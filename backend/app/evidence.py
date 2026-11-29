@@ -208,10 +208,11 @@ def _query_phrase(extraction):
 def _read(client, url, params, deadline, limit):
     if monotonic() >= deadline:
         raise TimeoutError
-    remaining = min(3.5, deadline - monotonic())
+    remaining = min(settings.web_read_timeout, deadline - monotonic())
     if remaining <= 0:
         raise TimeoutError
-    with client.stream("GET", url, params=params, timeout=remaining) as response:
+    timeout = httpx.Timeout(remaining, connect=min(settings.web_connect_timeout, remaining))
+    with client.stream("GET", url, params=params, timeout=timeout) as response:
         response.raise_for_status()
         content = bytearray()
         for chunk in response.iter_bytes(32_768):

@@ -92,6 +92,7 @@ export interface AuditOptions {
   online_search: boolean
   ai_analysis: boolean
   reverse_search?: boolean
+  use_cache?: boolean
   intended_use?: 'unspecified' | 'noncommercial' | 'commercial' | 'redistribute_modified' | 'commercial_modified'
 }
 
@@ -101,7 +102,7 @@ export interface UploadResult {
   errors: Array<{ filename: string, message: string }>
 }
 
-export type ProviderId = 'deepseek' | 'openai' | 'gemini' | 'anthropic' | 'mistral' | 'openrouter' | 'custom' | 'ollama'
+export type ProviderId = 'deepseek' | 'openai' | 'gemini' | 'anthropic' | 'mistral' | 'openrouter' | 'custom' | 'external_legacy' | 'ollama'
 
 export interface AiProvider {
   provider: ProviderId
@@ -113,11 +114,13 @@ export interface AiProvider {
   has_key: boolean
   configured: boolean
   json_mode: boolean
+  tls_compatibility: boolean
 }
 
 export interface Settings {
   ai: AiProvider | null
   active_provider: ProviderId | 'off'
+  provider_override: boolean
   providers: AiProvider[]
   legal_registries: Registry[]
 }

@@ -5,7 +5,7 @@ from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-AIProvider = Literal["deepseek", "openai", "gemini", "anthropic", "mistral", "openrouter", "custom", "ollama"]
+AIProvider = Literal["deepseek", "openai", "gemini", "anthropic", "mistral", "openrouter", "custom", "external_legacy", "ollama"]
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_EXIFTOOL_PATH = dotenv_values(BACKEND_DIR / ".env.defaults", interpolate=False).get("EXIFTOOL_PATH")
@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     mai_api_key: SecretStr = SecretStr("")
     mai_model: str = "deepseek-v4.1-flash"
     mai_tls_verify: bool = True
+    external_api_ca_file: str = ""
+    web_connect_timeout: float = Field(6, ge=1, le=20)
+    web_read_timeout: float = Field(8, ge=1, le=30)
     bright_data_proxy_user: str = ""
     bright_data_proxy_password: SecretStr = SecretStr("")
     bright_data_ca_file: str = ""

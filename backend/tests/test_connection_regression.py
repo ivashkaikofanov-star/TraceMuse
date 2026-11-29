@@ -1,0 +1,118 @@
+import json
+import shutil
+import socket
+import ssl
+import subprocess
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import httpx
+import pytest
+
+from app import deepseek
+from app.config import settings
+from app.db import init_db
+
+
+def test_legacy_profile_migrates_without_overwriting_external_provider(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, 'database_path', str(tmp_path / 'local.sqlite3'))
+    init_db()
+    deepseek.save_key('test-old-gateway-key', 'mai')
+    deepseek._write_settings('active', 'deepseek')
+    deepseek.configure_provider('custom', model='other-model', base_url='https://other.example.org/v1',
+                                label=None, json_mode=None, api_key='test-other-key')
+    monkeypatch.setenv('AI_PROVIDER', 'mai')
+    deepseek.migrate_legacy_profile()
+    assert deepseek.active_provider() == 'external_legacy'
+    assert deepseek.connection_settings('external_legacy')['base_url'] == deepseek.LEGACY_API_URL
+    assert deepseek.connection_settings('external_legacy')['model'] == settings.mai_model
+    assert deepseek._key('external_legacy') == 'test-old-gateway-key'
+    assert deepseek._key('mai') == 'test-old-gateway-key'
+    assert deepseek._key('custom') == 'test-other-key'
+    assert deepseek._key('deepseek') != 'test-old-gateway-key'
+    monkeypatch.delenv('AI_PROVIDER')
+    assert deepseek.active_provider() == 'deepseek'
+
+
+def test_model_catalog_preserves_ids_and_denies_non_chat(monkeypatch):
+    def response(key, path, *, provider, config):
+        assert path == '/models' and provider == 'deepseek'
+        return {'data': [
+            {'id': 'DeepSeek-V4-Flash', 'name': 'DeepSeek V4 Flash', 'mode': 'chat'},
+            {'id': 'deepseek-v4.1-flash'},
+            {'id': 'embed-v1', 'mode': 'embedding'},
+        ]}
+    monkeypatch.setattr(deepseek, '_request', response)
+    monkeypatch.setattr(deepseek, '_credentials', lambda _: 'fixture')
+    catalog = deepseek.list_models('deepseek')
+    assert catalog['models'] == ['DeepSeek-V4-Flash', 'deepseek-v4.1-flash']
+    assert catalog['options'][0]['label'] == 'DeepSeek V4 Flash'
+
+
+@pytest.mark.skipif(not shutil.which('openssl'), reason='OpenSSL executable required for an ephemeral TLS server')
+def test_actual_tls_transport_requires_trust_or_scoped_owner_override(monkeypatch, tmp_path):
+    certificate = tmp_path / 'certificate.pem'
+    private_key = tmp_path / 'key.pem'
+    host = 'api-ai.mai.ru'
+    subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', f'/CN={host}', '-addext', f'subjectAltName=DNS:{host}',
+                    '-keyout', str(private_key), '-out', str(certificate)],
+                   capture_output=True, check=True, timeout=20)
+    requests = []
+    sni = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers.get('Authorization')))
+            if self.path.endswith('redirect'):
+                self.send_response(302)
+                self.send_header('Location', 'https://other.example.org/v1/models')
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({'data': []}).encode())
+
+        def log_message(self, *_):
+            pass
+
+    with HTTPServer(('127.0.0.1', 0), Handler) as server:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certificate, private_key)
+        ctx.set_servername_callback(lambda _socket, name, _context: sni.append(name))
+        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        port = server.server_port
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        original_connect = socket.create_connection
+        monkeypatch.setattr(deepseek, '_addresses', lambda name, _: ['127.0.0.1'] if name == host else [])
+        monkeypatch.setattr(deepseek.socket, 'create_connection',
+                            lambda address, timeout: original_connect((address[0], port), timeout))
+        monkeypatch.setattr(settings, 'app_env', 'local')
+        monkeypatch.setattr(settings, 'mai_tls_verify', True)
+        monkeypatch.setattr(settings, 'external_api_ca_file', '')
+        config = {'base_url': deepseek.LEGACY_API_URL, 'label': 'External'}
+        try:
+            with pytest.raises(deepseek.ProviderError) as error:
+                deepseek._request('fixture', '/models', provider='custom', config=config)
+            assert error.value.code == 'certificate'
+            assert not requests
+            monkeypatch.setattr(settings, 'external_api_ca_file', str(certificate))
+            assert deepseek._request('fixture', '/models', provider='custom', config=config) == {'data': []}
+            monkeypatch.setattr(settings, 'external_api_ca_file', '')
+            monkeypatch.setattr(settings, 'mai_tls_verify', False)
+            assert deepseek._request('fixture', '/models', provider='custom', config=config) == {'data': []}
+            assert deepseek._ssl_context('https://other.example.org/v1').verify_mode == ssl.CERT_REQUIRED
+            with pytest.raises(deepseek.ProviderError) as error:
+                deepseek._request('fixture', '/redirect', provider='custom', config=config)
+            assert error.value.status == 302
+            monkeypatch.setattr(settings, 'app_env', 'production')
+            with pytest.raises(deepseek.ProviderError) as error:
+                deepseek._request('fixture', '/models', provider='custom', config=config)
+            assert error.value.code == 'certificate'
+            assert sni and set(sni) == {host}
+            assert requests == [('/v1/models', 'Bearer fixture'), ('/v1/models', 'Bearer fixture'),
+                                ('/v1/redirect', 'Bearer fixture')]
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)

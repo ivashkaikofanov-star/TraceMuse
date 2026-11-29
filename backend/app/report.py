@@ -53,7 +53,7 @@ def _photo(encoded: str | None, width: float):
         if not data.startswith(b'\xff\xd8'):
             return None
         image = PDFImage(BytesIO(data))
-        maximum_height = 342 if image.imageHeight > image.imageWidth else 282
+        maximum_height = 280 if image.imageHeight > image.imageWidth else 252
         scale = min(width / image.imageWidth, maximum_height / image.imageHeight)
         image.drawWidth = image.imageWidth * scale
         image.drawHeight = image.imageHeight * scale
@@ -92,7 +92,7 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
     body = ParagraphStyle('Body', fontName=FONT, fontSize=10, leading=15, textColor=TEXT, spaceAfter=5)
     title = ParagraphStyle('Title', parent=body, fontName=BOLD, fontSize=21, leading=27, spaceAfter=14)
     caption = ParagraphStyle('Caption', parent=body, alignment=TA_CENTER, fontSize=9, leading=13,
-                             textColor=MUTED, spaceAfter=9)
+                             textColor=MUTED, spaceAfter=6)
     quiet = ParagraphStyle('Quiet', parent=body, fontSize=9, leading=13, textColor=MUTED)
 
     stream = BytesIO()
@@ -124,7 +124,7 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
         for index, card in enumerate(cards):
             section = [heading] if index == 0 else []
             if image := _photo(card['image'], doc.width - 12):
-                section.extend([image, Spacer(1, 7)])
+                section.extend([image, Spacer(1, 5)])
             if card['locations']:
                 section.append(Paragraph(_text(' / '.join(card['locations'])), caption))
             if card['status'] == 'failed':
@@ -142,7 +142,7 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
                 ])
                 if credit := card.get('credit'):
                     section.append(Paragraph(_text(credit), quiet))
-            section.append(Spacer(1, 19))
+            section.append(Spacer(1, 14))
             content.append(KeepTogether(section))
     for error in errors or []:
         content.append(Paragraph(f'{_text(error["filename"])} · {_text(error["message"])}', quiet))

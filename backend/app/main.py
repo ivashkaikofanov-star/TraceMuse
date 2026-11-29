@@ -19,8 +19,10 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch, list_audits, original, recover_uploads, run_audit
 from .config import AIProvider, BACKEND_DIR, settings
 from .db import connect, database_path, init_db
-from .deepseek import (PROVIDERS, active_provider, choose_provider, configure_provider, connection_settings,
-                       has_key, is_configured, list_models, test_connection)
+from .deepseek import (active_provider, choose_provider, configure_provider, connection_settings,
+                       has_key, is_configured, legacy_tls_compatibility, list_models, migrate_legacy_profile,
+                       provider_choices, provider_override, test_connection)
+from .diagnostics import search_checks
 from .evidence import LEGAL_REGISTRIES
 from .extraction import ExtractionError, presentation_links
 from .report import render_pdf
@@ -36,6 +38,7 @@ IntendedUse = Literal['unspecified', 'noncommercial', 'commercial', 'redistribut
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    migrate_legacy_profile()
     recover_uploads()
     yield
 
@@ -56,6 +59,7 @@ class AuditOptions(BaseModel):
     ai_analysis: StrictBool = False
     reverse_search: StrictBool | None = None
     intended_use: IntendedUse = 'unspecified'
+    use_cache: StrictBool = True
 
 
 class ProviderSettings(BaseModel):
@@ -79,6 +83,8 @@ async def protect_secret_validation(request: Request, error: RequestValidationEr
 
 @app.middleware('http')
 async def protect_local_requests(request: Request, call_next):
+    if legacy_tls_compatibility() and (not request.client or request.client.host not in {'127.0.0.1', '::1'}):
+        return JSONResponse({'detail': 'Локальный режим подключения доступен только с этого компьютера.'}, status_code=403)
     if request.method in {'POST', 'PUT', 'DELETE'} and request.url.path.startswith('/api/'):
         origin = request.headers.get('origin')
         if origin and origin not in DEV_ORIGINS and origin != f"http://{request.headers.get('host')}":
@@ -120,7 +126,8 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
         try:
             items.append(run_audit(file.file, filename, options.online_search, options.ai_analysis,
                                    options.intended_use, options.reverse_search, reference=reference,
-                                   batch_id=batch_id, batch_position=position if batch_id else None))
+                                   batch_id=batch_id, batch_position=position if batch_id else None,
+                                   use_cache=options.use_cache))
         except ExtractionError as exc:
             errors.append({'filename': filename, 'message': str(exc)})
         except Exception as exc:
@@ -171,7 +178,7 @@ async def create_audits(request: Request):
 
     bounded_request = Request(request.scope, receive=bounded_receive)
     try:
-        async with bounded_request.form(max_files=MAX_FILES + 1, max_fields=4, max_part_size=1024) as form:
+        async with bounded_request.form(max_files=MAX_FILES + 1, max_fields=5, max_part_size=1024) as form:
             files = form.getlist('files')
             if not files or not all(isinstance(file, UploadFile) for file in files):
                 raise HTTPException(400, 'Выберите хотя бы один файл для проверки.')
@@ -192,6 +199,7 @@ async def create_audits(request: Request):
                 raise HTTPException(413, BODY_LIMIT_MESSAGE)
             flags = {name: form.get(name, 'false') for name in ('online_search', 'ai_analysis')}
             flags['reverse_search'] = form.get('reverse_search', flags['online_search'])
+            flags['use_cache'] = form.get('use_cache', 'true')
             if any(value not in ('true', 'false') for value in flags.values()):
                 raise HTTPException(400, 'Параметры согласия должны иметь значение true или false.')
             if flags['reverse_search'] == 'true' and flags['online_search'] != 'true':
@@ -229,7 +237,7 @@ def rerun_audit(audit_id: int, options: AuditOptions = AuditOptions()):
     try:
         with original(audit_id) as (stream, filename):
             return run_audit(stream, filename, options.online_search, options.ai_analysis,
-                             options.intended_use, options.reverse_search)
+                             options.intended_use, options.reverse_search, use_cache=options.use_cache)
     except KeyError as exc:
         raise HTTPException(404, 'Проверка не найдена.') from exc
     except (ExtractionError, AuditUnavailable) as exc:
@@ -276,16 +284,24 @@ def batch_report(batch_id: str):
 def get_settings():
     provider = active_provider()
     choices = [{**connection_settings(name), 'has_key': has_key(name), 'configured': is_configured(name)}
-               for name in PROVIDERS]
+               for name in provider_choices()]
     return {'ai': next((item for item in choices if item['provider'] == provider), None),
-            'active_provider': provider, 'providers': choices, 'legal_registries': LEGAL_REGISTRIES,
+            'active_provider': provider, 'provider_override': bool(provider_override()), 'providers': choices, 'legal_registries': LEGAL_REGISTRIES,
             'deepseek_configured': has_key('deepseek'), 'deepseek_model': connection_settings('deepseek')['model']}
 
 
 @app.put('/api/settings/active')
 def set_active_provider(body: ActiveProvider):
-    choose_provider(body.provider)
+    try:
+        choose_provider(body.provider)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     return get_settings()
+
+
+@app.post('/api/settings/search-diagnostics')
+def search_diagnostics():
+    return {'checks': search_checks()}
 
 
 @app.put('/api/settings/{provider}')

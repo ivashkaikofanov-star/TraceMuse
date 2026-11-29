@@ -161,7 +161,9 @@ def test_online_upload_runs_reverse_search_by_default(isolated_data, monkeypatch
         audit_id = response.json()['items'][0]['id']
         result = session.get(f'/api/audits/{audit_id}/report.json').json()['result']
         assert result['options']['reverse_search'] is True
-        assert result['image_review']['items'][0]['reverse_attempts'] == [
+        attempts = result['image_review']['items'][0]['reverse_attempts']
+        assert all(attempt['seconds'] >= 0 for attempt in attempts)
+        assert [{key: attempt[key] for key in ('provider', 'status')} for attempt in attempts] == [
             {'provider': 'Яндекс', 'status': 'no_results'}, {'provider': 'Google Lens', 'status': 'no_results'},
         ]
 
@@ -257,3 +259,25 @@ def test_rating_uses_intended_use_only_for_exact_evidence():
     assert assessment(extracted, exact, {}, 'commercial')['level'] == 'medium'
     license_terms.update(attribution_required=False)
     assert assessment(extracted, exact, {}, 'commercial')['level'] == 'low'
+
+
+def test_ai_401_keeps_verified_licence_in_full_audit(isolated_data, monkeypatch):
+    from test_rights import image_info
+
+    image = BytesIO()
+    Image.new('RGB', (120, 100), 'pink').save(image, 'JPEG')
+    content = image.getvalue()
+    digest = hashlib.sha1(content).hexdigest()
+    monkeypatch.setattr(rights, '_query', lambda *_: {'allimages': [image_info('Licensed.jpg', sha1=digest)]})
+    monkeypatch.setattr('app.audits.search_sources', lambda *_, **__: {'status': 'complete', 'items': []})
+    def reject(*_, **__):
+        raise deepseek.ProviderError('HTTP 401. Ключ отклонён.', 401)
+    monkeypatch.setattr(deepseek, '_request', reject)
+    with client() as session:
+        session.put('/api/settings/deepseek', json={'api_key': 'fixture-pseudo-key'})
+        response = session.post('/api/audits', files={'files': ('photo.jpg', content)},
+                                data={'online_search': 'true', 'ai_analysis': 'true', 'use_cache': 'false'})
+        assert response.status_code == 201
+        audit = session.get(f"/api/audits/{response.json()['items'][0]['id']}").json()['result']
+        assert audit['ai']['status'] == 'error'
+        assert audit['image_review']['cards'][0]['license'] == 'CC BY 4.0'

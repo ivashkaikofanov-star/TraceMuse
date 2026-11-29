@@ -203,7 +203,9 @@ def _lens(image_path):
     payload = json.loads(result.stdout.splitlines()[-1])
     status = payload['status']
     if status == 'certificate_error':
-        raise SearchError('unavailable', 'Браузер не смог проверить сертификат Google Lens.')
+        raise SearchError('certificate_error', 'Chromium не смог проверить сертификат Google Lens.')
+    if status == 'missing_dependency':
+        raise SearchError('not_configured', 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.')
     if status in {'captcha', 'rate_limited', 'unavailable', 'not_configured'}:
         messages = {'captcha': 'Google Lens запросил капчу.',
                     'rate_limited': 'Google Lens ограничил частоту запросов.',
@@ -335,7 +337,9 @@ def search_previews(previews: dict[str, bytes], *, provider: str | None = None) 
     with TemporaryDirectory(prefix='tracemuse-reverse-') as directory, ThreadPoolExecutor(max_workers=2) as pool:
         def search(item):
             index, (sha, data) = item
-            path = Path(directory) / f'{index}.jpg'
+            extension = ('.png' if data.startswith(b'\x89PNG') else
+                         '.webp' if data.startswith(b'RIFF') and data[8:12] == b'WEBP' else '.jpg')
+            path = Path(directory) / f'{index}{extension}'
             path.write_bytes(data)
             if provider is None:
                 return sha, _lookup(path)

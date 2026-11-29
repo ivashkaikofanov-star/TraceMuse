@@ -103,15 +103,41 @@ with sync_playwright() as p:
 
         page.get_by_role('link', name='Настройки').click()
         expect(page.get_by_role('heading', name='DeepSeek', exact=True)).to_be_visible()
-        expect(page.get_by_text('Ключ отсутствует', exact=True).first).to_be_visible()
-        expect(page.get_by_role('button', name='Проверить подключение')).to_have_count(8)
-        expect(page.get_by_role('button', name='Проверить подключение').first).to_be_disabled()
-        expect(page.get_by_role('heading', name='Google Gemini')).to_be_visible()
+        expect(page.get_by_text('Ключ отсутствует', exact=False)).to_be_visible()
+        expect(page.get_by_role('button', name='Сохранить и проверить подключение')).to_have_count(1)
+        expect(page.get_by_label('Активный провайдер ИИ').locator('option')).to_have_count(9)
         expect(page.get_by_text('МАИ', exact=False)).to_have_count(0)
-        page.get_by_label('Активный провайдер ИИ').select_option('off')
-        expect(page.get_by_label('Активный провайдер ИИ')).to_have_value('off')
+        page.get_by_label('Активный провайдер ИИ').select_option('custom')
+        card = page.get_by_role('region', name='Внешний API')
+        card.get_by_text('Расширенные настройки подключения').click()
+        card.get_by_label('Base URL').fill('https://external.example.org/v1')
+        card.get_by_label('API-ключ').fill('test-browser-external')
+        catalog = {'status': 'ok', 'options': [{'id': 'DeepSeek-V4-Flash', 'label': 'DeepSeek V4 Flash'},
+                                               {'id': 'deepseek-v4.1-flash', 'label': 'DeepSeek V4.1 Flash'}]}
+        def check_model_call(route):
+            saved = desktop.request.get(base + 'api/settings').json()['ai']
+            assert saved['base_url'] == 'https://external.example.org/v1' and saved['has_key']
+            route.fulfill(json=catalog)
+        def check_generation_call(route):
+            saved = desktop.request.get(base + 'api/settings').json()['ai']
+            assert saved['model'] == 'deepseek-v4.1-flash'
+            route.fulfill(json={'status': 'ok', 'message': 'Тестовая генерация завершилась.'})
+        page.route('**/api/settings/custom/models', check_model_call)
+        page.route('**/api/settings/custom/test', check_generation_call)
+        card.get_by_role('button', name='Сохранить и проверить подключение').click()
+        expect(card.get_by_text('Выберите модель из списка.')).to_be_visible()
+        expect(card.get_by_label('API-ключ')).to_have_value('')
+        card.get_by_label('Выберите модель').select_option('deepseek-v4.1-flash')
+        card.get_by_role('button', name='Сохранить и проверить подключение').click()
+        expect(card.get_by_text('Тестовая генерация завершилась.')).to_be_visible()
+        card.get_by_text('Расширенные настройки подключения').click()
         if shots:
             page.screenshot(path=shots / 'settings-desktop.png', full_page=True, animations='disabled')
+        page.get_by_label('Активный провайдер ИИ').select_option('deepseek')
+        expect(page.get_by_label('API-ключ')).to_have_value('')
+        assert not desktop.request.get(base + 'api/settings').json()['ai']['has_key']
+        page.get_by_label('Активный провайдер ИИ').select_option('off')
+        expect(page.get_by_label('Активный провайдер ИИ')).to_have_value('off')
         assert not errors, errors
 
         mobile = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, device_scale_factor=1, has_touch=True, locale='ru-RU', timezone_id='Europe/Moscow')
@@ -170,4 +196,4 @@ with sync_playwright() as p:
             desktop.request.delete(f'{base}api/audits/{audit_id}')
         browser.close()
 
-print('Chromium: dashboard assets, 1440px/390px layout, multiple upload with partial failure, rejected-only upload, local consent defaults, intended use, extraction, ZIP drag-and-drop and inventory, history/reports, PDF & JSON downloads, rerun/delete, settings without key')
+print('Chromium: dashboard assets, 1440px/390px layout, multiple upload with partial failure, rejected-only upload, local consent defaults, intended use, extraction, ZIP drag-and-drop and inventory, history/reports, PDF & JSON downloads, rerun/delete, provider-specific key fields, saved changes used for catalog and generation, exact model IDs')

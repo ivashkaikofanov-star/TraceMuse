@@ -203,6 +203,11 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
       <details>
         <summary><RotateCcw size={18} /> Повторить проверку</summary>
         <AuditConsent value={options} onChange={setOptions} disabled={Boolean(activeAction)} />
+          {options.online_search && <label className="consent-choice">
+            <input type="checkbox" checked={options.use_cache === false}
+              onChange={event => setOptions({ ...options, use_cache: !event.target.checked })} />
+            <span>Проверить источники заново без кеша</span>
+          </label>}
         <button className="button button-secondary" type="button" onClick={rerun} disabled={Boolean(activeAction)}>{activeAction === 'rerun' ? <LoaderCircle className="spinning" size={18} /> : <FileSearch size={17} />} Запустить повторно</button>
       </details>
       <button className="button button-danger" type="button" onClick={() => setConfirmDeletion(!confirmDeletion)} disabled={Boolean(activeAction)}><Trash2 size={17} /> Удалить проверку</button>

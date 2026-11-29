@@ -37,13 +37,13 @@ export function AuditConsent({ value, onChange, disabled = false }: {
     <label className="consent-choice">
       <input type="checkbox" checked={value.reverse_search ?? value.online_search} disabled={!value.online_search} onChange={event => onChange({ ...value, reverse_search: event.target.checked })} />
       <ScanLine size={18} />
-      <span><strong>Обратный поиск изображений</strong><small>Отправляет уменьшенные копии изображений в Яндекс. Если Яндекс не поможет подтвердить условия, TraceMuse попробует Google Lens.</small>
+      <span><strong>Обратный поиск изображений</strong><small>Отправляет извлечённые изображения или их уменьшенные копии в Яндекс. Если Яндекс не поможет подтвердить условия, TraceMuse попробует Google Lens.</small>
       </span>
     </label>
     {provider?.configured && <label className="consent-choice">
       <input type="checkbox" checked={value.ai_analysis} onChange={event => onChange({ ...value, ai_analysis: event.target.checked })} />
       <ScanLine size={18} />
-      <span><strong>Анализ ИИ</strong><small>{provider.label}{provider.provider === 'custom' ? ` (${provider.base_url})` : ''} получит текстовый контекст и сможет предложить запросы для поиска оригинала.</small></span>
+      <span><strong>Анализ ИИ</strong><small>{provider.label}{(provider.provider === 'custom' || provider.provider === 'external_legacy') ? ` (${provider.base_url})` : ''} получит текстовый контекст и сможет предложить запросы для поиска оригинала.</small></span>
     </label>}
   </fieldset>
 }

@@ -1,6 +1,7 @@
 """Verify image matches and material-specific declarations on public websites."""
 
 import re
+from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from html.parser import HTMLParser
@@ -21,6 +22,7 @@ MAX_LINKS = 18
 MAX_DOWNLOAD = 6_000_000
 MAX_PIXELS = 12_000_000
 BACKIEE_TERMS = 'https://backiee.com/terms-and-conditions'
+BACKIEE_HOSTS = {'backiee.com', 'www.backiee.com'}
 STOCK_TERMS = 'https://www.magnific.com/ai/docs/licenses-attribution'
 STOCK_CDNS = {'img.freepik.com', 'img.magnific.com'}
 STOCK_PAGES = {'www.freepik.com', 'www.magnific.com'}
@@ -147,6 +149,17 @@ def _page_images(response):
     by_url, original = page_declarations(response.data, response.url)
     page.original = page.original or original
     urls = list(by_url)
+    if urlsplit(response.url).hostname in BACKIEE_HOSTS:
+        primary = next((match[1] for value in page.images if (match := re.search(
+            r'/static/wallpapers/(?:[0-9]+x[0-9]+/)?([0-9]+)\.(?:jpe?g|webp|png)', value, re.I
+        ))), None)
+        if primary:
+            # Use only actual media URLs published on the card for its primary photo.
+            paths = re.findall(rf'/static/wallpapers/(?:[0-9]+x[0-9]+/)?{primary}\.(?:jpe?g|webp|png)',
+                               unescape(response.data.decode('utf-8', errors='replace')), re.I)
+            variants = [urljoin(response.url, path) for path in dict.fromkeys(paths)
+                        if re.search(r'/(?:1000x[0-9]+|1920x[0-9]+|3840x[0-9]+|5120x[0-9]+)/', path)]
+            page.images.extend(value for value in variants if value not in page.images)
     for value in page.images + page.photos:
         if url := public_url(urljoin(response.url, value)):
             if url != response.url and url not in urls:
@@ -162,7 +175,7 @@ def _describe(response, deadline, read, *, page_hint=None):
         and PurePosixPath(urlsplit(response.url).path).suffix.lower() in IMAGE_SUFFIXES
     )
     if is_image:
-        return [{**_image(response.data), 'url': response.url, 'media': response.url}], None, []
+        return [{**_image(response.data), 'url': response.url, 'media': response.url, 'primary_media': True}], None, []
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
@@ -178,7 +191,8 @@ def _describe(response, deadline, read, *, page_hint=None):
             media = read(url, deadline, MAX_DOWNLOAD)
             record = _image(media.data)
         except READ_ERRORS as exc:
-            errors.append(str(exc) if isinstance(exc, FetchError) else 'не удалось прочитать картинку')
+            prefix = 'Основное изображение: ' if url in primary_media or declarations else ''
+            errors.append(prefix + (str(exc) if isinstance(exc, FetchError) else 'не удалось прочитать картинку'))
             continue
         candidates.append({**record, 'url': response.url, 'media': media.url, 'title': page.title,
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
@@ -224,25 +238,46 @@ def _material(candidate, match, deadline, read):
         return result, record | {'license': licence, 'license_source': evidence['source']}
     if evidence.get('conflict'):
         return result, None
-    if parsed.hostname == 'backiee.com' and parsed.path.startswith('/wallpaper/') and rank == 0:
+    if parsed.hostname in BACKIEE_HOSTS and re.fullmatch(r'/wallpaper/[^/]+/\d+/?', parsed.path):
+        media = urlsplit(candidate['media'])
+        if media.hostname not in BACKIEE_HOSTS or not media.path.startswith('/static/wallpapers/'):
+            return result, None
+        if rank != 0 and not candidate.get('primary_media'):
+            return result, None
         try:
+            terms = read(BACKIEE_TERMS, deadline, 400_000)
+            if urlsplit(terms.url).hostname not in BACKIEE_HOSTS or 'terms' not in urlsplit(terms.url).path:
+                raise FetchError('условия перенаправлены на другую страницу')
             text = PlainText()
-            text.feed(read(BACKIEE_TERMS, deadline, 400_000).data.decode('utf-8', errors='replace'))
+            text.feed(terms.data.decode('utf-8', errors='replace'))
             text.close()
             policy = ' '.join(' '.join(text.parts).split()).casefold()
-        except FetchError as exc:
-            result['terms'] = f'Условия площадки недоступны: {exc}.'
+        except READ_ERRORS as exc:
+            result.update(terms=f'Условия площадки недоступны: {_check_error(exc)}.', terms_failed=True)
             return result, None
-        if 'non-commercial use' in policy and 'commercial use requires permission' in policy:
-            result.update(terms_url=BACKIEE_TERMS, terms='Для коммерческого использования нужно разрешение правообладателя.')
+        personal = re.search(r'personal.{0,48}non[\s‑–-]?commercial|non[\s‑–-]?commercial.{0,48}personal', policy)
+        permission = re.search(r'commercial (?:use|usage).{0,90}(?:requires?|must.{0,12}obtain|only with).{0,55}'
+                               r'(?:permission|consent|authori[sz]ation)', policy)
+        if personal and permission:
+            result.update(terms_url=terms.url, terms='Для коммерческого использования нужно разрешение правообладателя.')
             record['license_source'] = 'Backiee'
             record['license'] = {'kind': 'backiee_personal', 'name': 'Backiee · личное использование',
-                                 'url': BACKIEE_TERMS, 'commercial_allowed': False, 'restrictions': []}
+                                 'url': terms.url, 'commercial_allowed': False, 'restrictions': []}
             return result, record
+        result.update(terms='Условия личного и коммерческого использования не удалось подтвердить.', terms_failed=True)
     if parsed.hostname in STOCK_PAGES and parsed.path.startswith(('/premium-photo/', '/premium-vector/')):
         asset_id = re.search(r'_(\d+)\.htm$', parsed.path)
         media = urlsplit(candidate['media'])
-        if asset_id and media.hostname in STOCK_CDNS and re.search(rf'-{asset_id[1]}\.[a-z]+$', media.path, re.I):
+        if (asset_id and media.hostname in STOCK_CDNS
+                and media.path.split('/')[1:2] == parsed.path.split('/')[1:2]
+                and re.search(rf'-{asset_id[1]}\.[a-z]+$', media.path, re.I)):
+            try:
+                terms = read(STOCK_TERMS, deadline, 400_000)
+                if urlsplit(terms.url).hostname not in STOCK_PAGES or 'license' not in urlsplit(terms.url).path:
+                    raise FetchError('страница условий не совпала')
+            except READ_ERRORS as exc:
+                result.update(terms=_check_error(exc), terms_failed=True)
+                return result, None
             result.update(terms_url=STOCK_TERMS,
                           terms='Скачайте этот материал с подходящей лицензией и сохраните её.')
             record['license_source'] = 'Правило Magnific / Freepik'
@@ -268,7 +303,7 @@ def _inspect(target, deadline, read, hints):
     candidates = []
     try:
         response = read(target, deadline, MAX_DOWNLOAD)
-        candidates, original, reasons = _describe(response, deadline, read, page_hint=hints)
+        candidates, original, reasons = _describe(response, min(deadline, monotonic() + 15), read, page_hint=hints)
     except READ_ERRORS as exc:
         return [], {'url': target, 'status': 'unavailable', 'reason': _check_error(exc)}
 
@@ -281,8 +316,8 @@ def _inspect(target, deadline, read, hints):
     if original and original != response.url:
         try:
             upstream = read(original, deadline, MAX_DOWNLOAD)
-            if original == stock_card and urlsplit(original).path.split('/')[1] != urlsplit(upstream.url).path.split('/')[1]:
-                raise FetchError('каталог перенаправил на материал другого типа')
+            if original == stock_card and source_key(original) != source_key(upstream.url):
+                raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
             found, _, errors = _describe(upstream, deadline, read)
             candidates.extend(found)
             reasons.extend(errors)
@@ -291,11 +326,13 @@ def _inspect(target, deadline, read, hints):
                            + _check_error(exc))
     if not candidates and not reasons:
         reasons.append('на странице не найдено доступное изображение для сверки')
-    return candidates, {'url': target, 'status': 'checked' if candidates else 'unavailable',
+    incomplete = (any(reason.startswith('Основное изображение:') for reason in reasons)
+                  or not any(candidate.get('primary_media') for candidate in candidates))
+    return candidates, {'url': target, 'status': ('incomplete' if incomplete else 'checked') if candidates else 'unavailable',
                         'reason': '; '.join(dict.fromkeys(reasons))[:320]}
 
 
-def compare_links(assets, urls, previews, *, image_hints=None, read=None):
+def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None):
     """Verify files on arbitrary public hosts while retaining per-link diagnostics."""
     read = read or fetch
     unique = {}
@@ -303,6 +340,7 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None):
         if target := _target(url):
             unique.setdefault(source_key(target), target)
     targets = list(unique.values())[:MAX_LINKS]
+    omitted = len(unique) - len(targets)
     if not targets:
         return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
     image_hints = image_hints or {}
@@ -314,10 +352,11 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None):
                     samples[asset['sha256']] = _sample(image)
             except READ_ERRORS:
                 pass
-    deadline = monotonic() + 15
+    deadline = min(deadline, monotonic() + 26) if deadline is not None else monotonic() + 35
+    fetch_deadline = min(deadline, monotonic() + 18)
     by_image, checks = {}, []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_inspect, target, deadline, read, image_hints.get(target)) for target in targets]
+        futures = [pool.submit(_inspect, target, fetch_deadline, read, image_hints.get(target)) for target in targets]
         for future in futures:
             candidates, check = future.result()
             checks.append(check)
@@ -328,11 +367,11 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None):
                     if result := _match(asset, candidate, samples.get(sha)):
                         matches = True
                         by_image.setdefault(sha, []).append((result, candidate, check['url']))
-            if matches:
+            if matches and check['status'] != 'incomplete':
                 check['status'] = 'matched'
     matches = {}
     policies = {}
-    license_deadline = monotonic() + 15
+    license_deadline = min(deadline, monotonic() + 10)
     for sha, entries in by_image.items():
         links, labels, materials = {}, [], []
         for match, item, origin in sorted(entries, key=lambda entry: entry[0][0]):
@@ -351,5 +390,6 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None):
             elif urlsplit(item['url']).hostname in STOCK_CDNS:
                 labels.append(PurePosixPath(unquote(urlsplit(item['url']).path)).stem.split('_', 1)[0].replace('-', ' '))
         matches[sha] = {'links': list(links.values())[:6], 'labels': labels[:6], 'materials': materials[:6]}
-    return {'checked': sum(check['status'] != 'unavailable' for check in checks),
-            'eligible': len(targets), 'matched': len(matches), 'pages': checks}, matches
+    return {'checked': sum(check['status'] in {'checked', 'matched'} for check in checks),
+            'eligible': len(targets), 'matched': len(matches), 'pages': checks,
+            **({'omitted': omitted} if omitted else {})}, matches

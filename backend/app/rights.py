@@ -1,18 +1,22 @@
 """Find and verify material-specific licensing for each unique image."""
 
 import base64
+import json
+import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from io import BytesIO
 from threading import Lock
 import re
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import urlsplit
 
 import httpx
 from PIL import Image
 
 from . import web_images
+from .db import connect
 from .deepseek import plan_image_searches
 from .evidence import HTTP_HEADERS, _catalog_meta, _file_url, _http_url, _license, _pages, _plain, _query, _read
 from .license_evidence import _exiftool_executable, _image_metadata, field_url
@@ -23,8 +27,37 @@ from .reverse_search import NAMES, license_links, search_previews, source_key, s
 NETWORK_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError)
 STOP_WORDS = set('image photo picture logo photograph illustration background slide png jpg jpeg svg webp img file picture vector and with from this version crop copy of the in a by on is for corbis stock фотография слайд фото изображение логотип презентация картинка рисунок скачать версия'.split())
 FORMAT_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
-CANDIDATES_PER_ENGINE = 12
-CANDIDATE_BATCH = 4
+CANDIDATES_PER_ENGINE = 24
+CANDIDATE_BATCH = 6
+CACHE_VERIFIER = 1
+EVIDENCE_MAX_AGE = 7 * 24 * 60 * 60
+
+
+def _cached_evidence(sha):
+    try:
+        with connect() as db:
+            row = db.execute('SELECT checked_at, materials FROM image_evidence WHERE sha256=? AND verifier=? AND checked_at>=?',
+                             (sha, CACHE_VERIFIER, int(time()) - EVIDENCE_MAX_AGE)).fetchone()
+        if row:
+            return row['checked_at'], json.loads(row['materials'])
+    except (sqlite3.Error, ValueError):
+        pass
+    return None
+
+
+def _remember_evidence(sha, materials):
+    verified = [item for item in materials if item['match_kind'] in CONFIRMED_MATCHES and item['license'].get('kind')]
+    if not verified:
+        return
+    now = int(time())
+    try:
+        with connect() as db:
+            db.execute('DELETE FROM image_evidence WHERE checked_at < ?', (now - EVIDENCE_MAX_AGE,))
+            db.execute('INSERT INTO image_evidence VALUES (?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET '
+                       'verifier=excluded.verifier, checked_at=excluded.checked_at, materials=excluded.materials',
+                       (sha, CACHE_VERIFIER, now, json.dumps(verified, ensure_ascii=False)))
+    except sqlite3.Error:
+        pass
 
 
 class AuditWeb:
@@ -149,8 +182,8 @@ def _commons_hash(client, deadline, asset, matches):
             })
 
 
-def _check_pages(asset, previews, urls, state, read, hints=None):
-    checks, findings = web_images.compare_links([asset], urls, previews, image_hints=hints, read=read)
+def _check_pages(asset, previews, urls, state, read, hints=None, *, deadline=None):
+    checks, findings = web_images.compare_links([asset], urls, previews, image_hints=hints, read=read, deadline=deadline)
     state['pages'].extend(checks['pages'])
     found = findings.get(asset['sha256'], {})
     for material in found.get('materials', []):
@@ -173,8 +206,10 @@ def _metadata(asset, originals, executable, deadline, state, previews, read):
         return
     metadata = _image_metadata(data, '/' + asset['name'], deadline, executable)
     state['metadata'] = {'status': 'checked', 'fields': metadata}
-    if title := metadata.get('Title'):
-        state['labels'].append(_plain(title, 120))
+    for field in ('Title', 'Description', 'Creator', 'Artist', 'By-line', 'Credit'):
+        if value := metadata.get(field):
+            state['labels'].append(_plain(value if isinstance(value, str) else ' '.join(map(str, value[:4]))
+                                          if isinstance(value, list) else '', 120))
     addresses = list(dict.fromkeys(
         address for field in ('Source', 'WebStatement', 'License')
         if (address := source_url(field_url(metadata.get(field))))
@@ -184,25 +219,33 @@ def _metadata(asset, originals, executable, deadline, state, previews, read):
         _check_pages(asset, previews, addresses, state, read)
 
 
-def _reverse(asset, previews, state, read, engine):
+def _reverse(asset, search_image, previews, state, read, engine):
+    started = monotonic()
     sha = asset['sha256']
-    result = search_previews({sha: previews[sha]}, provider=engine)[sha]
+    result = search_previews({sha: search_image}, provider=engine)[sha]
     links = license_links(result.matches)
-    state['attempts'].extend(result.attempts)
+    state['attempts'].extend(attempt | {'seconds': round(monotonic() - started, 2)} for attempt in result.attempts)
     state['engines'].append(result.status)
+    if result.status == 'unavailable':
+        state['gaps'].append(engine + '_unavailable')
     state['candidates'].extend({'provider': NAMES[engine], 'url': link['url'], 'title': link['title']}
                                for link in links)
-    checked = {source_key(page['url']) for page in state['pages'] if page['status'] != 'unavailable'}
-    links = [link for link in links if source_key(link['url']) not in checked][:CANDIDATES_PER_ENGINE]
-    for index in range(0, len(links), CANDIDATE_BATCH):
+    checked = {source_key(page['url']) for page in state['pages'] if page['status'] in {'checked', 'matched'}}
+    links = [link for link in links if source_key(link['url']) not in checked]
+    if len(links) > CANDIDATES_PER_ENGINE:
+        state['gaps'].append(engine + '_candidate_limit')
+    stage_end = monotonic() + 48
+    for index in range(0, min(len(links), CANDIDATES_PER_ENGINE), CANDIDATE_BATCH):
+        if monotonic() >= stage_end:
+            state['gaps'].append(engine + '_candidate_budget')
+            break
         batch = links[index:index + CANDIDATE_BATCH]
         _check_pages(asset, previews, [link['url'] for link in batch], state, read,
-                     {link['url']: [link['thumbnail']] for link in batch if link.get('thumbnail')})
+                     {link['url']: [link['thumbnail']] for link in batch if link.get('thumbnail')},
+                     deadline=stage_end)
         if _confirmed(state['materials']):
             break
-    if links and not state['labels']:
-        if label := next((_meaningful(link['title']) for link in links if _meaningful(link['title'])), ''):
-            state['labels'].append(label)
+    state['labels'].extend(link['title'] for link in links[:8] if link.get('title'))
 
 
 def _text_search(client, deadline, asset, previews, term, state):
@@ -222,6 +265,7 @@ def _text_search(client, deadline, asset, previews, term, state):
                 sample = web_images._image(previews[asset['sha256']])['sample'] if asset['sha256'] in previews else None
                 match = web_images._match(asset, web_images._image(data), sample)
             except NETWORK_ERRORS:
+                state['gaps'].append('commons_media_unavailable')
                 continue
             if not match or match[1] not in CONFIRMED_MATCHES:
                 continue
@@ -242,7 +286,9 @@ def _outcome(asset, state, intended_use, preview, status):
         'status': {'keep': 'reuse', 'credit': 'credit'}.get(decision['action'], 'review'),
         'source': source, 'search_status': status, 'failed': status == 'failed', 'reason': decision['detail'],
         'web_matches': list(state['web_matches'].values()), 'reverse_attempts': attempts,
-        'diagnostics': {key: state[key] for key in ('pages', 'candidates', 'metadata', 'commons', 'text')},
+        'diagnostics': {key: state[key] for key in (
+            'pages', 'candidates', 'metadata', 'commons', 'text', 'queries', 'gaps', 'cache', 'seconds', 'resolution',
+        )} | {key: asset.get(key) for key in ('sha256', 'sha1', 'phash', 'width', 'height')},
     }
     choice = {'keep': 'Можно использовать', 'credit': 'Нужна подпись', 'restricted': 'Заменить',
               'conditional': 'Нужно выполнить условия', 'unverified': 'Не установлено'}
@@ -261,12 +307,54 @@ def _outcome(asset, state, intended_use, preview, status):
 def _state():
     return {'materials': [], 'labels': [], 'pages': [], 'web_matches': {}, 'candidates': [],
             'attempts': [], 'engines': [], 'metadata': {'status': 'not_started'},
-            'commons': 'not_started', 'text': 'not_started'}
+            'commons': 'not_started', 'text': 'not_started', 'queries': [], 'gaps': [],
+            'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started'}
+
+
+def _search_variant(asset, originals, previews):
+    sha = asset['sha256']
+    data = originals.get(sha)
+    if not data:
+        return previews.get(sha)
+    if len(data) <= 4_000_000 and asset.get('format') in {'JPEG', 'PNG', 'WEBP'}:
+        return data
+    try:
+        from .extraction import jpeg_preview
+
+        with Image.open(BytesIO(data), formats=('JPEG', 'PNG', 'WEBP')) as image:
+            return jpeg_preview(image, 1280)
+    except NETWORK_ERRORS:
+        return previews.get(sha)
+
+
+def _search_terms(client, asset, photos, state, terms, budget, limit):
+    deadline = monotonic() + budget
+    distinct = {}
+    for value in terms:
+        if isinstance(value, str) and (term := _meaningful(value)):
+            distinct.setdefault(term.casefold(), term)
+        if len(distinct) == limit:
+            break
+    for term in distinct.values():
+        if monotonic() >= deadline:
+            state['text'] = 'budget_exhausted'
+            state['gaps'].append('text_budget_exhausted')
+            break
+        try:
+            _text_search(client, min(deadline, monotonic() + 8), asset, photos, term, state)
+            state['text'] = 'checked'
+            state['queries'].append({'query': term, 'status': 'checked'})
+        except NETWORK_ERRORS as exc:
+            state['text'] = 'unavailable'
+            state['queries'].append({'query': term, 'status': type(exc).__name__})
+            state['gaps'].append('text_query_unavailable')
+        if _confirmed(state['materials']):
+            break
 
 
 def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled: bool,
                   previews: dict[str, bytes] | None = None, *, report_previews: dict[str, bytes] | None = None,
-                  reference: tuple[str, list[str]] | None = None, original_images=None) -> dict:
+                  reference: tuple[str, list[str]] | None = None, original_images=None, use_cache=True) -> dict:
     assets = _assets(extraction)
     if not assets:
         return {'status': 'no_images', 'total': 0, 'checked': 0, 'items': []}
@@ -284,85 +372,122 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
         linked['reference'] = reference[0]
     for sha, state in states.items():
         state['pages'].extend(linked['pages'])
+        if linked.get('omitted'):
+            state['gaps'].append('linked_source_limit')
         found = findings.get(sha, {})
-        state['materials'].extend(found.get('materials', []))
+        for material in found.get('materials', []):
+            _record_match(state['materials'], material)
         state['web_matches'].update((link['url'], link) for link in found.get('links', []))
         state['labels'].extend(found.get('labels', []))
+        if _confirmed(state['materials']):
+            state['resolution'] = 'provided_source'
 
     executable = _exiftool_executable()
     originals = original_images.data if original_images is not None else {}
-    deadline = monotonic() + 125
     with httpx.Client(headers=HTTP_HEADERS, follow_redirects=False) as client, ThreadPoolExecutor(max_workers=3) as pool:
-        def search_original(asset):
+        def deterministic(asset):
             sha = asset['sha256']
             state = states[sha]
-            if _confirmed(state['materials']) or monotonic() >= deadline:
-                return
-            _metadata(asset, originals, executable, monotonic() + 5, state, photos, read)
-            if _confirmed(state['materials']):
-                return
+            started = monotonic()
             try:
-                _commons_hash(client, monotonic() + 7, asset, state['materials'])
-                state['commons'] = 'checked'
-            except NETWORK_ERRORS as exc:
-                state['commons'] = f'error: {type(exc).__name__}'
-            if not _confirmed(state['materials']) and previews is not None and sha in previews:
-                for engine in ('yandex', 'lens'):
-                    if monotonic() >= deadline:
-                        state['engines'].append('unavailable')
-                        state['attempts'].append({'provider': engine, 'status': 'budget_exhausted'})
-                        break
-                    _reverse(asset, previews, state, read, engine)
-                    if _confirmed(state['materials']):
-                        break
+                if _confirmed(state['materials']):
+                    return
+                # Explicit links are an independent, current check. In particular
+                # do not replace contradictory fresh evidence with cached evidence.
+                if use_cache and (cached := _cached_evidence(sha)) and not state['materials']:
+                    checked_at, materials = cached
+                    if _confirmed(materials):
+                        state['materials'].extend(materials)
+                        state['cache'] = {'status': 'hit', 'checked_at': checked_at, 'verifier': CACHE_VERIFIER}
+                        state['resolution'] = 'cache'
+                        return
+                state['cache'] = 'miss' if use_cache else 'bypassed'
+                _metadata(asset, originals, executable, monotonic() + 7, state, photos, read)
+                if _confirmed(state['materials']):
+                    state['resolution'] = 'metadata'
+                    return
+                try:
+                    _commons_hash(client, monotonic() + 9, asset, state['materials'])
+                    state['commons'] = 'checked'
+                except NETWORK_ERRORS as exc:
+                    state['commons'] = f'error: {type(exc).__name__}'
+                    state['gaps'].append('commons_unavailable')
+                if _confirmed(state['materials']):
+                    state['resolution'] = 'commons'
+                    return
+                if previews is not None:
+                    variant = _search_variant(asset, originals, previews)
+                    if variant:
+                        for engine in ('yandex', 'lens'):
+                            _reverse(asset, variant, photos, state, read, engine)
+                            if _confirmed(state['materials']):
+                                state['resolution'] = engine
+                                return
+                    else:
+                        state['gaps'].append('reverse_image_unavailable')
+                terms = (asset['description'], asset['metadata_hint'], *state['labels'],
+                         asset['search_context'], asset['name'].rsplit('.', 1)[0])
+                _search_terms(client, asset, photos, state, terms, 22, 4)
+                if _confirmed(state['materials']):
+                    state['resolution'] = 'text'
+            finally:
+                state['seconds'] = round(monotonic() - started, 2)
 
-        list(pool.map(search_original, assets))
+        list(pool.map(deterministic, assets))
         remaining = [asset for asset in assets if not _confirmed(states[asset['sha256']]['materials'])]
-        planning = plan_image_searches([
-            {'id': asset['id'], 'name': asset['name'], 'context': asset['search_context'][:360],
-             'description': asset['description'] or asset['metadata_hint'],
-             'visual_hint': next(iter(states[asset['sha256']]['labels']), '')}
-            for asset in remaining[:12]
-        ], intended_use) if ai_enabled and remaining else {'status': 'disabled', 'queries': {}}
+        planning = {'status': 'disabled', 'queries': {}}
+        if ai_enabled and remaining:
+            try:
+                planning = plan_image_searches([
+                    {'id': asset['id'], 'name': asset['name'], 'context': asset['search_context'][:360],
+                     'description': asset['description'] or asset['metadata_hint'],
+                     'visual_hint': next(iter(states[asset['sha256']]['labels']), '')}
+                    for asset in remaining[:12]
+                ], intended_use)
+            except NETWORK_ERRORS:
+                planning = {'status': 'unavailable', 'queries': {}}
 
-        def search_text(asset):
-            state = states[asset['sha256']]
-            if monotonic() >= deadline:
-                state['text'] = 'budget_exhausted'
-                return
-            query = planning['queries'].get(asset['id'], {}).get('source')
-            for hint in (query, asset['description'], asset['metadata_hint'], *state['labels'],
-                         asset['search_context'], asset['name'].rsplit('.', 1)[0]):
-                if hint and (term := _meaningful(hint)):
-                    try:
-                        _text_search(client, monotonic() + 8, asset, photos, term, state)
-                        state['text'] = 'checked'
-                    except NETWORK_ERRORS:
-                        state['text'] = 'unavailable'
-                    break
+            def supplemental(asset):
+                state = states[asset['sha256']]
+                query = planning['queries'].get(asset['id'], {}).get('source')
+                if query and all(_meaningful(query).casefold() != row['query'].casefold() for row in state['queries']):
+                    started = monotonic()
+                    _search_terms(client, asset, photos, state, (query,), 8, 1)
+                    state['seconds'] += round(monotonic() - started, 2)
+                    if _confirmed(state['materials']):
+                        state['resolution'] = 'ai_query'
 
-        list(pool.map(search_text, remaining))
+            list(pool.map(supplemental, remaining))
 
     items = []
     for asset in assets:
         sha = asset['sha256']
         state = states[sha]
-        engines = state['engines']
+        if any(page['status'] in {'unavailable', 'incomplete'} for page in state['pages']):
+            state['gaps'].append('page_or_primary_media_incomplete')
+        if any(link.get('terms_failed') for link in state['web_matches'].values()):
+            state['gaps'].append('licence_terms_incomplete')
         if _confirmed(state['materials']):
             status = 'completed'
-        elif engines and all(result == 'unavailable' for result in engines):
-            status = 'failed'
-        elif 'found' in engines or engines and all(result == 'no_results' for result in engines):
-            attempted_pages = [page for page in state['pages'] if page['status'] != 'unavailable']
-            essential_blocked = ('unavailable' in engines and not attempted_pages
-                                 and state['text'] != 'checked')
-            status = 'failed' if essential_blocked else 'partial' if 'unavailable' in engines else 'completed'
-        elif previews is None and (state['commons'] == 'checked' or any(
-            page['status'] != 'unavailable' for page in state['pages']
-        )):
+            if state['resolution'] != 'cache':
+                _remember_evidence(sha, state['materials'])
+        elif state['gaps']:
+            status = 'partial' if state['commons'] == 'checked' or 'found' in state['engines'] else 'failed'
+            if state['engines'] and all(result == 'unavailable' for result in state['engines']):
+                status = 'failed'
+        elif state['commons'] == 'checked' or state['pages']:
             status = 'completed'
         else:
             status = 'failed'
+        if status != 'completed' or not _confirmed(state['materials']):
+            exact = [item for item in state['materials']
+                     if item['match_kind'] in CONFIRMED_MATCHES and item['license'].get('kind')]
+            if len(exact) > 1:
+                try:
+                    with connect() as db:
+                        db.execute('DELETE FROM image_evidence WHERE sha256=?', (sha,))
+                except sqlite3.Error:
+                    pass
         items.append(_outcome(asset, state, intended_use, photos.get(sha), status))
 
     return {'status': 'partial' if any(item['search_status'] != 'completed' for item in items) else 'complete',

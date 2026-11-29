@@ -46,6 +46,8 @@ def init_db() -> None:
         conn.execute('CREATE TABLE IF NOT EXISTS pixabay_cache (cache_key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS audit_batches (id TEXT PRIMARY KEY, errors_json TEXT NOT NULL)')
         conn.execute('CREATE TABLE IF NOT EXISTS ai_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS image_evidence ('
+                     'sha256 TEXT PRIMARY KEY, verifier INTEGER NOT NULL, checked_at INTEGER NOT NULL, materials TEXT NOT NULL)')
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(audits)")}
         for name, field_type in {"storage_id": "TEXT", "sha256": "TEXT", "size_bytes": "INTEGER",
                                  "batch_id": "TEXT", "batch_position": "INTEGER"}.items():

@@ -509,3 +509,24 @@ a, button, input, summary { outline-offset: 4px; }
 .key-form label { display: grid; gap: 6px; }
 .key-form label.provider-toggle { display: flex; align-items: center; }
 .key-form input:not([type="checkbox"]) { width: 100%; }
+
+.provider-layout { max-width: 880px; display: grid; gap: 16px; }
+.provider-layout .provider-choice { display: grid; gap: 10px; margin: 0; }
+.provider-layout select {
+  width: 100%;
+  min-width: 0;
+  color: var(--text);
+  background: #181817;
+  border: 1px solid var(--line-light);
+  padding: 11px 14px;
+  border-radius: 22px;
+  font: inherit;
+}
+.provider-layout select:focus-visible { outline: 2px solid var(--orange); outline-offset: 2px; }
+.provider-fields { min-width: 0; display: grid; gap: 15px; padding: 0; margin: 0; border: 0; }
+.provider-submit { width: 100%; min-height: 48px; }
+.provider-refresh { display: flex; align-items: center; gap: 8px; padding: 0; border: 0; background: none; color: var(--orange); justify-self: start; cursor: pointer; font: inherit; }
+.provider-advanced > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.provider-advanced > summary::after { content: '⌄'; margin-left: auto; }
+.provider-advanced[open] > summary::after { rotate: 180deg; }
+.provider-fields .provider-advanced > :not(summary) { margin-top: 12px; }

@@ -7,7 +7,10 @@ from pathlib import Path
 
 
 def search(path):
-    from google_lens_pro import LensConfig, LensRateLimitError, LensScraper
+    try:
+        from google_lens_pro import LensConfig, LensRateLimitError, LensScraper
+    except ImportError:
+        return {'status': 'missing_dependency'}
 
     browser = os.environ.get('TRACEMUSE_LENS_BROWSER')
     config = LensConfig(use_saved_session=False, headless=True, timeout=8, executable_path=browser)

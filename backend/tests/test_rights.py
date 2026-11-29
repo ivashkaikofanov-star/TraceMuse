@@ -222,3 +222,52 @@ def test_conflicting_license_and_missing_author_differ(monkeypatch):
     card, = image_cards({'items': [item]})
     assert card['status'] == 'restricted' and 'credit' not in card
     assert card['source_name'] == 'Wikimedia Commons'
+
+
+def test_deterministic_queries_continue_and_ai_timeout_isolated(monkeypatch):
+    extraction_data = extraction()
+    asset = extraction_data['images'][0]
+    asset['placements'][0]['description'] = 'Первый описательный запрос'
+    asset['placements'][0]['context'] = 'Второй описательный запрос'
+    events = []
+
+    def search(_client, _deadline, params):
+        if 'aisha1' in params:
+            return {}
+        events.append(params['gsrsearch'])
+        return {}
+
+    def planner(*_):
+        assert events == ['Первый описательный запрос', 'Второй описательный запрос']
+        raise TimeoutError
+
+    monkeypatch.setattr(rights, '_query', search)
+    monkeypatch.setattr(rights, 'plan_image_searches', planner)
+    review = rights.review_images(extraction_data, 'commercial', True, True, use_cache=False)
+    assert review['items'][0]['search_status'] == 'completed'
+    assert review['model_status'] == 'unavailable'
+
+
+def test_confirmed_evidence_cache_and_bypass(monkeypatch, tmp_path):
+    from app.db import init_db
+
+    monkeypatch.setattr(settings, 'database_path', str(tmp_path / 'cache.sqlite3'))
+    init_db()
+    calls = []
+    def search(*_):
+        calls.append(True)
+        return {'allimages': [image_info('Exact.jpg')]} if len(calls) == 1 else {}
+
+    monkeypatch.setattr(rights, '_query', search)
+    args = (extraction(), 'commercial', True, False)
+    original = rights.review_images(*args)['items'][0]
+    assert original['source']['license']['kind'] == 'cc_by'
+    cached = rights.review_images(*args)['items'][0]
+    assert cached['diagnostics']['resolution'] == 'cache'
+    assert cached['source'] == original['source'] and len(calls) == 1
+    fresh = rights.review_images(*args, use_cache=False)['items'][0]
+    assert fresh['source'] is None and len(calls) == 2
+
+
+def test_partial_search_is_not_a_negative_licence_result():
+    assert image_cards({'items': [{'search_status': 'partial'}]})[0]['status'] == 'failed'

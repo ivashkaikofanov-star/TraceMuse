@@ -226,3 +226,40 @@ def test_filtered_candidates_remove_galleries_signin_and_tracking():
     ]
     ranked = license_links([{'url': url} for url in values])
     assert [item['url'] for item in ranked] == ['https://www.example.org/work/17?id=5']
+
+
+def test_backiee_www_recoded_primary_photo_reaches_pdf(tmp_path, monkeypatch):
+    from pypdf import PdfReader
+    from app.report import render_pdf
+
+    picture, path = raster(tmp_path)
+    previews = {}
+    ex = extract(path, path.name, previews=previews)
+    page = 'https://www.backiee.com/wallpaper/photo/1234'
+    media = 'https://www.backiee.com/static/wallpapers/240x160/5678.jpg'
+    converted = BytesIO()
+    picture.resize((240, 160)).save(converted, 'JPEG', quality=60)
+    install_pages(monkeypatch, {
+        page: ('text/html', f'<meta property="og:image" content="{media}">'.encode()),
+        media: ('image/jpeg', converted.getvalue()),
+        web_images.BACKIEE_TERMS: ('text/html', b'<p>Personal non-commercial use only.</p><p>Commercial use requires prior consent from the artist.</p>'),
+    })
+    review = rights.review_images(ex, 'commercial', True, False, report_previews=previews,
+                                  reference=('reference.pptx', [page]), use_cache=False)
+    item, = review['items']
+    assert item['source']['match_kind'] == 'transformed'
+    assert item['rights']['category'] == 'backiee_personal'
+    pdf = PdfReader(BytesIO(render_pdf({'filename': 'sample.jpg', 'result': {'image_review': review}})))
+    assert 'разрешение правообладателя' in pdf.pages[0].extract_text().replace('\n', ' ')
+    links = [a.get_object()['/A']['/URI'] for a in pdf.pages[0]['/Annots']]
+    assert links == [page]
+
+
+def test_gzip_is_decompressed_with_an_output_limit():
+    import gzip
+
+    data = gzip.compress(b'x' * 400)
+    response = public_web._response(200, {'content-encoding': 'gzip'}, [data], monotonic() + 5, 410)
+    assert response[1] == b'x' * 400
+    with pytest.raises(FetchError, match='размер'):
+        public_web._response(200, {'content-encoding': 'gzip'}, [data], monotonic() + 5, 100)

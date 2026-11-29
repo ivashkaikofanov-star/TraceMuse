@@ -63,7 +63,7 @@ def image_cards(review: dict) -> list[ImageCard]:
             card['explanation'] = ' '.join(
                 value for value in (rights.get('detail'), rights.get('changes'), rights.get('warning')) if value
             )
-        elif item.get('search_status') in {'failed', 'disabled', 'not_started'} or (
+        elif item.get('search_status') in {'failed', 'partial', 'disabled', 'not_started', 'budget_exhausted'} or (
             'search_status' not in item and item.get('failed') and item.get('reverse_search') == 'unavailable'
         ):
             card['status'] = 'failed'

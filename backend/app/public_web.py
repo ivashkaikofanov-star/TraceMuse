@@ -3,6 +3,8 @@
 import http.client
 import ipaddress
 import socket
+import ssl
+import zlib
 from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
 from time import monotonic, time
@@ -11,18 +13,19 @@ from urllib.request import getproxies, proxy_bypass
 
 import httpx
 
+from .config import settings
 from .evidence import HTTP_HEADERS, _http_url
 
 # These public publishers and CDNs can also be reached through an operator-configured proxy.
 PROXY_HOSTS = frozenset({
-    'backiee.com', 'blogger.googleusercontent.com', 'i.pinimg.com', 'www.pinterest.com',
+    'backiee.com', 'www.backiee.com', 'blogger.googleusercontent.com', 'i.pinimg.com', 'www.pinterest.com',
     'au.pinterest.com', 'ca.pinterest.com', 'img.freepik.com', 'img.magnific.com',
     'www.magnific.com', 'www.freepik.com', 'iqtisadiyyat.az', 'www.goodfon.ru',
     'www.goodfon.com', 'images.pexels.com', 'www.pexels.com', 'images.unsplash.com',
     'unsplash.com', 'www.flickr.com', 'live.staticflickr.com', 'commons.wikimedia.org', 'upload.wikimedia.org', 'avatars.mds.yandex.net', 'creativecommons.org',
 })
 REDIRECTS = {301, 302, 303, 307, 308}
-HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'identity'}
+HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'gzip, identity'}
 TRANSLATION_PREFIXES = tuple(ipaddress.IPv6Network(prefix) for prefix in ('64:ff9b::/96', '64:ff9b:1::/48'))
 
 
@@ -83,14 +86,26 @@ def _addresses(hostname, port):
     return list(dict.fromkeys(entry[4][0] for entry in resolved))
 
 
-def _body(chunks, deadline, limit):
+def _body(chunks, deadline, limit, encoding='identity'):
     data = bytearray()
-    for chunk in chunks:
-        if monotonic() >= deadline:
-            raise FetchError('истекло время проверки')
-        if len(data) + len(chunk) > limit:
-            raise FetchError('ответ превышает допустимый размер')
-        data.extend(chunk)
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == 'gzip' else None
+    received = 0
+    try:
+        for chunk in chunks:
+            if monotonic() >= deadline:
+                raise FetchError('истекло время проверки')
+            received += len(chunk)
+            if received > limit:
+                raise FetchError('ответ превышает допустимый размер')
+            if inflater:
+                chunk = inflater.decompress(chunk, limit - len(data) + 1)
+            if len(data) + len(chunk) > limit:
+                raise FetchError('ответ превышает допустимый размер')
+            data.extend(chunk)
+        if inflater and not inflater.eof:
+            raise FetchError('сайт вернул неполный gzip-ответ')
+    except zlib.error as exc:
+        raise FetchError('сайт вернул повреждённый gzip-ответ') from exc
     return bytes(data)
 
 
@@ -107,10 +122,11 @@ def _response(status, headers, chunks, deadline, limit):
     if length.isascii() and length.isdecimal() and len(length) < 12 and int(length) > limit:
         raise FetchError('ответ превышает допустимый размер')
     encoding = headers.get('content-encoding', 'identity')
-    if encoding.lower() not in {'', 'identity'}:
+    encoding = encoding.lower()
+    if encoding not in {'', 'identity', 'gzip'}:
         raise FetchError('сайт вернул неподдерживаемое кодирование')
     return (headers.get('content-type', '').split(';', 1)[0].strip().lower(),
-            _body(chunks, deadline, limit), headers.get('link', ''))
+            _body(chunks, deadline, limit, encoding), headers.get('link', ''))
 
 
 def _fetch_direct(parsed, addresses, deadline, limit):
@@ -120,8 +136,11 @@ def _fetch_direct(parsed, addresses, deadline, limit):
         target += '?' + quote(parsed.query, safe="%:@!$&'()*+,;=/?-._~")
     factory = http.client.HTTPSConnection if parsed.scheme == 'https' else http.client.HTTPConnection
     last_error = None
-    for address in addresses[:3]:
-        timeout = min(3.5, deadline - monotonic())
+    # Spread the remaining time across addresses so an unreachable first
+    # IPv6 or IPv4 endpoint does not consume the entire connection budget.
+    addresses = addresses[:3]
+    for index, address in enumerate(addresses):
+        timeout = min(settings.web_connect_timeout, (deadline - monotonic()) / (len(addresses) - index))
         if timeout <= 0:
             raise FetchError('истекло время проверки')
         connection = factory(parsed.hostname, port, timeout=timeout)
@@ -129,10 +148,17 @@ def _fetch_direct(parsed, addresses, deadline, limit):
         # The HTTP Host header and HTTPS SNI still use the publisher's hostname.
         connection._create_connection = lambda *_args: socket.create_connection((address, port), timeout)
         try:
+            connection.connect()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise FetchError('истекло время проверки')
+            connection.sock.settimeout(min(settings.web_read_timeout, remaining))
             connection.request('GET', target, headers=HEADERS)
             with connection.getresponse() as response:
                 return _response(response.status, response.headers, iter(lambda: response.read1(32_768), b''),
                                  deadline, limit)
+        except ssl.SSLCertVerificationError as exc:
+            raise FetchError('не удалось проверить TLS-сертификат сайта') from exc
         except (OSError, http.client.HTTPException) as exc:
             last_error = exc
         finally:
@@ -148,7 +174,7 @@ def fetch(url, deadline, limit):
         if not url:
             raise FetchError('адрес не поддерживается')
         parsed = urlsplit(url)
-        timeout = min(3.5, deadline - monotonic())
+        timeout = min(settings.web_read_timeout, deadline - monotonic())
         if timeout <= 0:
             raise FetchError('истекло время проверки')
         try:
@@ -158,13 +184,14 @@ def fetch(url, deadline, limit):
         proxy = getproxies()
         if parsed.hostname in PROXY_HOSTS and (proxy.get(parsed.scheme) or proxy.get('all')) and not proxy_bypass(parsed.hostname):
             try:
-                with httpx.Client(headers=HEADERS, follow_redirects=False, timeout=timeout) as client:
+                proxy_timeout = httpx.Timeout(timeout, connect=min(settings.web_connect_timeout, timeout))
+                with httpx.Client(headers=HEADERS, follow_redirects=False, timeout=proxy_timeout) as client:
                     with client.stream('GET', url) as response:
                         result = _response(response.status_code, response.headers, response.iter_raw(), deadline, limit)
-            except httpx.TimeoutException as exc:
-                raise FetchError('сайт не ответил вовремя') from exc
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError):
+                result = _fetch_direct(parsed, addresses, deadline, limit)
             except (httpx.HTTPError, httpx.InvalidURL) as exc:
-                raise FetchError('не удалось установить соединение с сайтом') from exc
+                raise FetchError('не удалось установить соединение через прокси') from exc
         else:
             result = _fetch_direct(parsed, addresses, deadline, limit)
         if isinstance(result, tuple):

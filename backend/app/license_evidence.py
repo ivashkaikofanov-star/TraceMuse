@@ -163,7 +163,7 @@ def _image_metadata(data, image_url, deadline, executable):
             response = subprocess.run(
                 [executable, '-json', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
                  '-XMP-dc:Creator', '-EXIF:Artist', '-EXIF:Copyright', '-IPTC:By-line', '-IPTC:Credit', '-IPTC:Source',
-                 '-XMP-dc:Title', '-XMP-cc:License', '-XMP-dc:Source', str(image)], capture_output=True, check=True,
+                 '-XMP-dc:Title', '-XMP-dc:Description', '-EXIF:ImageDescription', '-XMP-cc:License', '-XMP-dc:Source', str(image)], capture_output=True, check=True,
                 timeout=min(3, remaining),
             )
         payload = json.loads(response.stdout)
