@@ -166,6 +166,7 @@ def _describe(response, deadline, read, *, page_hint=None):
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
+    primary_media = {public_url(urljoin(response.url, value)) for value in page.images}
     candidates, errors = [], []
     if page_hint:
         # A search thumbnail may help prioritize an image already present on the
@@ -181,7 +182,8 @@ def _describe(response, deadline, read, *, page_hint=None):
             continue
         candidates.append({**record, 'url': response.url, 'media': media.url, 'title': page.title,
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
-                           'page_data': response.data, 'image_on_page': True, 'image_data': media.data})
+                           'page_data': response.data, 'image_on_page': True, 'image_data': media.data,
+                           'primary_media': url in primary_media or bool(declarations)})
     original = source_url(urljoin(response.url, page.original or page.canonical))
     return candidates, original if original != response.url else None, errors
 
@@ -207,6 +209,7 @@ def _material(candidate, match, deadline, read):
         candidate['url'], candidate['media'], page_data=candidate.get('page_data', b''),
         declarations=candidate.get('declarations', []), image_on_page=candidate.get('image_on_page', False),
         deadline=deadline, read=read, image_data=candidate.get('image_data'),
+        image_primary=candidate.get('primary_media', False),
     )
     if evidence.get('source'):
         result['license_source'] = evidence['source']

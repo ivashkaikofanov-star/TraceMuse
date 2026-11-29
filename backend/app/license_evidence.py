@@ -8,7 +8,7 @@ from collections import defaultdict, deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import extruct
 from lxml import etree, html
@@ -251,7 +251,7 @@ def _commons_section(data, url):
     return result
 
 
-def _bank_rule(page_url, image_url):
+def _bank_rule(page_url, image_url, *, image_primary):
     page, media = urlsplit(page_url), urlsplit(image_url)
     base = {'commercial_allowed': True, 'derivatives_distribution_allowed': True, 'restrictions': []}
     if host_matches(page.hostname, 'freepik.com') and host_matches(media.hostname, 'freepik.com'):
@@ -263,7 +263,8 @@ def _bank_rule(page_url, image_url):
                     'license': base | {'kind': 'freepik_attribution', 'name': 'Только с атрибуцией · Freepik License',
                                        'attribution_required': True, 'url': FREEPIK_TERMS,
                                        'usage_note': 'Скачайте материал по действующей лицензии Freepik и добавьте подпись, указанную в ней.'}}
-    if page.hostname in {'unsplash.com', 'www.unsplash.com'} and page.path.startswith('/photos/') and media.hostname == 'images.unsplash.com':
+    if (image_primary and page.hostname in {'unsplash.com', 'www.unsplash.com'}
+            and page.path.startswith('/photos/') and media.hostname == 'images.unsplash.com'):
         if re.fullmatch(r'/photos/[^/]+/?', page.path):
             return {'source': 'Правило Unsplash', 'url': UNSPLASH_TERMS,
                     'license': base | {'kind': 'unsplash', 'name': 'Коммерческое использование разрешено · Unsplash License',
@@ -287,7 +288,7 @@ def _bank_rule(page_url, image_url):
 
 
 def extract_license(page_url, image_url, *, page_data=None, declarations=None, image_on_page=None,
-                    deadline=None, read=fetch, image_data=None):
+                    deadline=None, read=fetch, image_data=None, image_primary=True):
     """Return the best available evidence for this media URL."""
     deadline = monotonic() + 12 if deadline is None else deadline
     page_url, image_url = public_url(page_url), public_url(image_url)
@@ -326,10 +327,15 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
         except READ_ERRORS:
             pass
 
-    if image_on_page and (rule := _bank_rule(page_url, image_url)):
+    if image_on_page and (rule := _bank_rule(page_url, image_url, image_primary=image_primary)):
         return rule
     parsed = urlsplit(page_url)
-    if page_data and parsed.hostname == 'commons.wikimedia.org' and '/wiki/File:' in parsed.path:
+    filename = unquote(parsed.path).removeprefix('/wiki/File:').replace(' ', '_')
+    media = urlsplit(image_url)
+    commons_file = (media.hostname == 'upload.wikimedia.org'
+                    and filename in unquote(media.path).split('/'))
+    if (page_data and parsed.hostname == 'commons.wikimedia.org'
+            and unquote(parsed.path).startswith('/wiki/File:') and (commons_file or image_primary)):
         if result := _commons_section(page_data, page_url):
             return result
     return structured or metadata_note

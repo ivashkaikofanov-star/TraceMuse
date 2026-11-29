@@ -136,3 +136,10 @@ def test_commons_licensing_section_supplies_evidence_and_author():
     assert result['license']['kind'] == 'cc_by'
     assert result['notice'] == 'Released under CC BY 4.0'
     assert result['author'] == 'Alice'
+
+
+def test_unsplash_page_rule_does_not_apply_to_its_other_images():
+    page = 'https://unsplash.com/photos/photo-123456789'
+    media = 'https://images.unsplash.com/photo-related.jpg'
+    result = license_evidence.extract_license(page, media, page_data=b'', image_on_page=True, image_primary=False)
+    assert not result.get('license')
