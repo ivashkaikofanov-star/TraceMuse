@@ -18,6 +18,8 @@ class ImageCard(TypedDict):
     explanation: NotRequired[str]
     action: NotRequired[str]
     credit: NotRequired[str]
+    source_check: NotRequired[dict]
+    source_evidence: NotRequired[bool]
 
 
 def _location(value: str) -> str:
@@ -42,6 +44,10 @@ def image_cards(review: dict) -> list[ImageCard]:
         }
         if item.get('id'):
             card['id'] = item['id']
+        if source_check := item.get('source_check'):
+            card['source_check'] = source_check
+        if item.get('source_evidence'):
+            card['source_evidence'] = True
         rights = item.get('rights') or {}
         source = item.get('source') or {}
         licence = source.get('license') or {}

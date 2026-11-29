@@ -135,7 +135,7 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         audit_url = f'/api/audits/{audit_id}'
         review = session.get(audit_url + '/report.json').json()['result']['image_review']
         assert review['linked_check'] == {'reference': 'sources.pptx', 'checked': 1, 'eligible': 1, 'matched': 1,
-                                          'pages': [{'url': media, 'status': 'matched', 'reason': ''}]}
+                                          'pages': [{'url': media, 'status': 'matched', 'reason': '', 'media_checked': 1}]}
         assert not review['items'][0]['reverse_attempts']
         item, = review['items']
         assert item['web_matches'][0]['url'] == media
@@ -326,3 +326,57 @@ def test_retry_a_single_image_keeps_other_proofs_and_updates_existing_pdf(isolat
         assert any(card.get('source_url', '').endswith('File:Second.jpg') for card in updated)
         pdf = PdfReader(BytesIO(session.get(path + '/report.pdf').content))
         assert sum(len(page.get('/Annots', [])) for page in pdf.pages) == 2
+
+
+def test_source_check_uses_only_the_provided_page_and_refreshes_pdf(isolated_data, monkeypatch):
+    picture = BytesIO()
+    Image.new('RGB', (200, 150), 'blue').save(picture, 'JPEG')
+    primary = picture.getvalue()
+    link = 'https://unsplash.com/photos/forest-Abcde123456'
+    media = 'https://images.unsplash.com/photo-123'
+    checked = []
+    page = (f'<meta property="og:image" content="{media}">'
+            '<p>Free to use under the <a href="/license">Unsplash License</a></p>').encode()
+
+    def fetch(url, *_):
+        checked.append(url)
+        if url == link:
+            return PublicResponse(url, 'text/html', page)
+        assert url == media
+        return PublicResponse(url, 'image/jpeg', primary)
+
+    def unexpected(*_, **__):
+        pytest.fail('single-source verification must not call the automatic search')
+
+    monkeypatch.setattr(web_images, 'fetch', fetch)
+    monkeypatch.setattr(rights, '_query', unexpected)
+    monkeypatch.setattr(rights, 'search_previews', unexpected)
+    monkeypatch.setattr(rights, 'plan_image_searches', unexpected)
+    with client() as session:
+        created = session.post('/api/audits', files={'files': ('photo.jpg', primary)},
+                               data={'intended_use': 'commercial'})
+        assert created.status_code == 201
+        path = '/api/audits/' + str(created.json()['items'][0]['id'])
+        response = session.post(f'{path}/images/I1/source', json={'reference_url': link + '?utm_source=example'})
+        assert response.status_code == 200, response.text
+        assert checked == [link, media]
+        card, = response.json()['result']['image_review']['cards']
+        assert card['source_check'] == {'status': 'confirmed', 'url': link}
+        assert card['license'] == 'Unsplash License'
+        report = PdfReader(BytesIO(session.get(path + '/report.pdf').content))
+        assert any('Unsplash License' in page.extract_text() for page in report.pages)
+
+
+def test_submitted_photo_and_document_are_not_a_verified_licence(isolated_data):
+    photo = BytesIO()
+    Image.new('RGB', (200, 150), 'blue').save(photo, 'JPEG')
+    with client() as session:
+        created = session.post('/api/audits', files={'files': ('photo.jpg', photo.getvalue())})
+        path = '/api/audits/' + str(created.json()['items'][0]['id'])
+        local_pdf = session.get(f'{path}/report.pdf').content
+        response = session.post(f'{path}/images/I1/source-evidence',
+                                files={'photo': ('photo.jpg', photo.getvalue()), 'document': ('terms.pdf', local_pdf)})
+        assert response.status_code == 200, response.text
+        card, = response.json()['result']['image_review']['cards']
+        assert card['source_evidence'] is True
+        assert 'license' not in card

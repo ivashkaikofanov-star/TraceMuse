@@ -12,11 +12,13 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from PIL import Image, ImageChops, ImageStat
 
+from . import commons
 from .evidence import PlainText, _plain
 from .extraction import image_phash, pixel_hash
-from .license_evidence import _name, extract_license, page_declarations
+from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
+from .visual_match import Geometry, normalized, same_crop
 
 MAX_LINKS = 18
 MAX_DOWNLOAD = 6_000_000
@@ -113,9 +115,10 @@ def _image(data):
     with Image.open(BytesIO(data), formats=IMAGE_FORMATS) as image:
         if image.width * image.height > MAX_PIXELS or getattr(image, 'is_animated', False):
             raise FetchError('картинка превышает лимит или является анимацией')
-        return {'sha256': sha256(data).hexdigest(), 'size': image.size,
-                'pixels': pixel_hash(image) if image.width * image.height <= 2_000_000 else None,
-                'phash': int(image_phash(image), 16), 'sample': _sample(image)}
+        view = normalized(image)
+        return {'sha256': sha256(data).hexdigest(), 'size': view.size,
+                'pixels': pixel_hash(view) if view.width * view.height <= 2_000_000 else None,
+                'phash': int(image_phash(view), 16), 'sample': _sample(view), 'visual': Geometry(view)}
 
 
 def _difference(left, right):
@@ -136,7 +139,11 @@ def _crop_distance(full, smaller, ratio):
     return 255
 
 
-def _match(asset, candidate, sample):
+def _match(asset, candidate, sample, visual=None):
+    if candidate.get('api_sha1'):
+        if asset.get('sha1') == candidate['api_sha1']:
+            return 0, 'bytes', 'Совпадение SHA-1 исходного файла Wikimedia Commons'
+        return None
     if asset['sha256'] == candidate['sha256']:
         return 0, 'bytes', 'Файл совпал с загруженным изображением'
     if candidate['pixels'] and asset.get('pixel_sha256') == candidate['pixels']:
@@ -144,13 +151,15 @@ def _match(asset, candidate, sample):
     if not sample or not asset.get('phash') or min(asset['width'], asset['height'], *candidate['size']) < 96:
         return None
     width, height = candidate['size']
-    ratio = (width / height) / (asset['width'] / asset['height'])
+    ratio = (width / height) / (asset.get('visual_width', asset['width']) / asset.get('visual_height', asset['height']))
     other = candidate['sample']
     distance = (int(asset['phash'], 16) ^ candidate['phash']).bit_count()
     color = _difference(sample, other)
     textured = max(ImageStat.Stat(sample.convert('L')).stddev) > 12
     if 0.96 <= ratio <= 1.04 and distance <= 5 and color <= 17 and textured:
         return 1, 'transformed', 'Совпадение после изменения размера или сжатия'
+    if textured and visual and candidate.get('visual') and same_crop(visual, candidate['visual']):
+        return 1, 'transformed', 'Совпадение после геометрической сверки изображения'
     if 0.92 <= ratio <= 1.08 and distance <= 8 and color <= 30 and textured:
         return 2, 'similar', 'Возможное совпадение с другой обрезкой или обработкой'
     if textured and (0.45 <= ratio <= 0.96 or 1.04 <= ratio <= 2.2) and (
@@ -176,7 +185,7 @@ def _page_images(response):
     page.feed(response.data.decode('utf-8', errors='replace'))
     by_url, original = page_declarations(response.data, response.url, source_links=page.source_links)
     page.original = page.original or original
-    urls = list(by_url)
+    urls = []
     if urlsplit(response.url).hostname in BACKIEE_HOSTS:
         primary = next((match[1] for value in page.images if (match := re.search(
             r'/static/wallpapers/(?:[0-9]+x[0-9]+/)?([0-9]+)\.(?:jpe?g|webp|png)', value, re.I
@@ -188,7 +197,7 @@ def _page_images(response):
             variants = [urljoin(response.url, path) for path in dict.fromkeys(paths)
                         if re.search(r'/(?:1000x[0-9]+|1920x[0-9]+|3840x[0-9]+|5120x[0-9]+)/', path)]
             page.images.extend(value for value in variants if value not in page.images)
-    for value in page.images + page.photos:
+    for value in [*page.images, *by_url, *page.photos]:
         if url := public_url(urljoin(response.url, value)):
             if url != response.url and url not in urls:
                 urls.append(url)
@@ -208,6 +217,17 @@ def _describe(response, deadline, read, *, page_hint=None):
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
     primary_media = {public_url(urljoin(response.url, value)) for value in page.images}
+    if photo_id := unsplash_id(response.url):
+        if page.canonical and unsplash_id(urljoin(response.url, page.canonical)) != photo_id:
+            raise FetchError('каноническая карточка Unsplash относится к другому материалу')
+        primary_paths = {urlsplit(value).path for value in primary_media if value
+                         and urlsplit(value).hostname in {'images.unsplash.com', 'plus.unsplash.com'}}
+        entries = [(url, declarations) for url, declarations in entries
+                   if urlsplit(url).path in primary_paths or any(
+                       unsplash_id(urljoin(response.url, field_url(row.get('mainEntityOfPage') or row.get('@id')))) == photo_id
+                       for _, row in declarations
+                   )]
+        primary_media = {url for url, _ in entries}
     candidates, errors = [], []
     if page_hint:
         # A search thumbnail may help prioritize an image already present on the
@@ -245,6 +265,12 @@ def _material(candidate, match, deadline, read):
         result['page_author'] = candidate['page_author']
     if rank == 2:
         return result, None
+    if record := candidate.get('commons_material'):
+        licence = record['license']
+        result.update(license_source=record['license_source'], author=record['author'])
+        if licence.get('kind'):
+            result.update(terms_url=licence['url'], terms=f'Для этого изображения указана {licence["name"]}.')
+        return result, record | {'match': message, 'match_kind': kind}
 
     record = {'title': title, 'url': candidate['url'], 'media_url': candidate['media'],
               'author': '', 'match': message, 'match_kind': kind}
@@ -263,8 +289,10 @@ def _material(candidate, match, deadline, read):
     if evidence.get('notice'):
         result['terms'] = evidence['notice']
     if licence := evidence.get('license'):
-        if evidence.get('author'):
-            result['author'] = record['author'] = evidence['author']
+        if author := (evidence.get('author') or (candidate.get('page_author') if candidate.get('primary_media') else '')):
+            result['author'] = record['author'] = author
+        if parsed.hostname in {'www.flickr.com', 'flickr.com'} and candidate.get('primary_media'):
+            evidence['source'] = result['license_source'] = 'Flickr'
         result.setdefault('terms', f'Для этого изображения указана {licence["name"]}.')
         return result, record | {'license': licence, 'license_source': evidence['source']}
     if evidence.get('conflict'):
@@ -329,7 +357,40 @@ def _check_error(error):
     return 'Не удалось прочитать ответ сайта.'
 
 
-def _inspect(target, deadline, read, hints):
+def _commons_candidates(target, deadline, read):
+    response = commons.card(target, min(deadline, monotonic() + 8), read)
+    if not response:
+        return None
+    info, material = response
+    urls = commons.media_urls(info)
+    if not urls or not re.fullmatch(r'[0-9a-f]{40}', info.get('sha1') or ''):
+        raise FetchError('Commons API не вернул адрес или SHA-1 исходного файла')
+    base = {'url': material['url'], 'media': material.get('media_url') or urls[0],
+            'commons_material': material, 'primary_media': True, 'title': material['title'], 'page_author': material['author']}
+    candidates = [base | {'api_sha1': info['sha1'], 'sha256': 'commons:' + info['sha1']}]
+    errors = []
+    for url in urls:
+        try:
+            reply = read(url, deadline, MAX_DOWNLOAD)
+            if urlsplit(reply.url).hostname not in {'thumb.wikimedia.org', 'upload.wikimedia.org'} or (
+                unquote(urlsplit(reply.url).path) != unquote(urlsplit(url).path)
+            ):
+                raise FetchError('адрес файла Commons изменился при переадресации')
+            candidates.append(base | _image(reply.data))
+        except READ_ERRORS as exc:
+            errors.append(_check_error(exc))
+    check = {'url': target, 'status': 'checked' if len(candidates) > 1 else 'incomplete',
+             'reason': '; '.join(dict.fromkeys(errors))[:320], 'via': 'commons_api', 'media_checked': len(candidates) - 1}
+    return candidates, check
+
+
+def _inspect(target, deadline, read, hints, target_only=False):
+    try:
+        if checked := _commons_candidates(target, deadline, read):
+            return checked
+    except READ_ERRORS:
+        # Public HTML is still an independent way to verify a known card.
+        pass
     reasons = []
     candidates = []
     pending = [(target, 0, False)]
@@ -345,6 +406,10 @@ def _inspect(target, deadline, read, hints):
             response = read(url, deadline, MAX_DOWNLOAD)
             if stock and identity != source_key(response.url):
                 raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
+            if identity[:2] == ('flickr.com', 'photo') and source_key(response.url) != identity:
+                raise FetchError('Flickr перенаправил на страницу другого материала')
+            if (requested_photo := unsplash_id(url)) and unsplash_id(response.url) != requested_photo:
+                raise FetchError('Unsplash перенаправил на страницу другого материала')
             visited.add(source_key(response.url))
             found, originals, issues = _describe(response, min(deadline, monotonic() + 15), read,
                                                   page_hint=hints if depth == 0 else None)
@@ -352,7 +417,10 @@ def _inspect(target, deadline, read, hints):
             reasons.extend(issues)
         except READ_ERRORS as exc:
             if not depth:
-                return [], {'url': target, 'status': 'unavailable', 'reason': _check_error(exc)}
+                check = {'url': target, 'status': 'unavailable', 'reason': _check_error(exc)}
+                if isinstance(exc, FetchError) and exc.transport:
+                    check['transport'] = exc.transport
+                return [], check
             source_failures.append(url)
             reasons.append(f'исходная страница {urlsplit(url).hostname}: ' + _check_error(exc))
             continue
@@ -361,23 +429,27 @@ def _inspect(target, deadline, read, hints):
         stock_card = _stock_card(response.url)
         if stock_card:
             pending.append((stock_card, depth + 1, True))
-        pending.extend((original, depth + 1, False) for original in originals)
+        pending.extend((original, depth + 1, False) for original in originals
+                       if not target_only or urlsplit(original).hostname == urlsplit(response.url).hostname)
         if response.link:
             linked = re.search(r'<([^>]+)>\s*;\s*rel\s*=\s*"?canonical', response.link, re.IGNORECASE)
-            if linked and (canonical := source_url(urljoin(response.url, linked[1]))):
+            if linked and (canonical := source_url(urljoin(response.url, linked[1]))) and (
+                not target_only or urlsplit(canonical).hostname == urlsplit(response.url).hostname
+            ):
                 pending.append((canonical, depth + 1, False))
     if not candidates and not reasons:
         reasons.append('на странице не найдено доступное изображение для сверки')
     incomplete = (any(reason.startswith('Основное изображение:') for reason in reasons)
                   or not any(candidate.get('primary_media') for candidate in candidates))
     check = {'url': target, 'status': ('incomplete' if incomplete else 'checked') if candidates else 'unavailable',
-             'reason': '; '.join(dict.fromkeys(reasons))[:320]}
+             'reason': '; '.join(dict.fromkeys(reasons))[:320],
+             'media_checked': sum(bool(candidate.get('primary_media')) for candidate in candidates)}
     if source_failures:
         check['source_failures'] = source_failures
     return candidates, check
 
 
-def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None):
+def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None, target_only=False):
     """Verify files on arbitrary public hosts while retaining per-link diagnostics."""
     read = read or fetch
     unique = {}
@@ -389,30 +461,34 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
     if not targets:
         return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
     image_hints = image_hints or {}
-    samples = {}
+    samples, visuals = {}, {}
     for asset in assets:
         if data := previews.get(asset['sha256']):
             try:
                 with Image.open(BytesIO(data), formats=('JPEG',)) as image:
                     samples[asset['sha256']] = _sample(image)
+                    visuals[asset['sha256']] = Geometry(image)
             except READ_ERRORS:
                 pass
     deadline = min(deadline, monotonic() + 26) if deadline is not None else monotonic() + 35
     fetch_deadline = min(deadline, monotonic() + 18)
     by_image, checks = {}, []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_inspect, target, fetch_deadline, read, image_hints.get(target)) for target in targets]
+        futures = [pool.submit(_inspect, target, fetch_deadline, read, image_hints.get(target), target_only)
+                   for target in targets]
         for future in futures:
             candidates, check = future.result()
             checks.append(check)
             matches = False
+            api_match = False
             for candidate in candidates:
                 for asset in assets:
                     sha = asset['sha256']
-                    if result := _match(asset, candidate, samples.get(sha)):
+                    if result := _match(asset, candidate, samples.get(sha), visuals.get(sha)):
                         matches = True
+                        api_match |= bool(candidate.get('api_sha1'))
                         by_image.setdefault(sha, []).append((result, candidate, check['url']))
-            if matches and check['status'] != 'incomplete':
+            if matches and (check['status'] != 'incomplete' or api_match):
                 check['status'] = 'matched'
     matches = {}
     policies = {}

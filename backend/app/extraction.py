@@ -24,6 +24,7 @@ from pypdf import PdfReader, apply_configuration
 from pypdf.errors import PyPdfError
 
 from .visual import identify_graphics
+from .visual_match import normalized
 
 MIB = 1024 * 1024
 MAX_TEXT = 80_000
@@ -234,14 +235,16 @@ def _image_record(stream: BinaryIO, name: str, expected: str | None = None,
         image.verify()
     stream.seek(0)
     with Image.open(stream, formats=formats) as image:
-        record['phash'] = image_phash(image)
+        view = normalized(image)
+        record['visual_width'], record['visual_height'] = view.size
+        record['phash'] = image_phash(view)
         record['phash_algorithm'] = 'dct64'
         if width * height <= 2_000_000:
-            record['pixel_sha256'] = pixel_hash(image)
-        if matches := identify_graphics(image, split=True):
+            record['pixel_sha256'] = pixel_hash(view)
+        if matches := identify_graphics(view, split=True):
             record['logo_references'] = matches
         if previews is not None and len(previews) < MAX_IMAGES and record['sha256'] not in previews:
-            previews[record['sha256']] = jpeg_preview(image, 640)
+            previews[record['sha256']] = jpeg_preview(view, 640)
         metadata = {
             label: _short(image.info[field])
             for field, label in [('Title', 'title'), ('Description', 'description')]

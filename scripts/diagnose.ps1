@@ -2,6 +2,7 @@ param(
     [int]$AuditId = 24,
     [switch]$Live,
     [switch]$AiSearch,
+    [switch]$CommonsControl,
     [string]$Presentation,
     [string]$Reference,
     [string]$Pdf,
@@ -16,6 +17,7 @@ if (-not (Test-Path -LiteralPath $python)) {
 $argsForPython = @('-m', 'app.diagnostics', '--audit-id', $AuditId)
 if ($Live) { $argsForPython += '--live' }
 if ($AiSearch) { $argsForPython += '--ai-search' }
+if ($CommonsControl) { $argsForPython += '--commons-control' }
 if ($Presentation) { $argsForPython += @('--presentation', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Presentation)) }
 if ($Reference) { $argsForPython += @('--reference', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Reference)) }
 if ($Pdf) { $argsForPython += @('--pdf', $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Pdf)) }

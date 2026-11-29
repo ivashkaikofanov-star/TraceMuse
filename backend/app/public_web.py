@@ -22,7 +22,8 @@ PROXY_HOSTS = frozenset({
     'au.pinterest.com', 'ca.pinterest.com', 'img.freepik.com', 'img.magnific.com',
     'www.magnific.com', 'www.freepik.com', 'iqtisadiyyat.az', 'www.goodfon.ru',
     'www.goodfon.com', 'images.pexels.com', 'www.pexels.com', 'images.unsplash.com',
-    'unsplash.com', 'www.flickr.com', 'live.staticflickr.com', 'commons.wikimedia.org', 'upload.wikimedia.org', 'avatars.mds.yandex.net', 'creativecommons.org',
+    'unsplash.com', 'www.unsplash.com', 'www.flickr.com', 'live.staticflickr.com', 'commons.wikimedia.org',
+    'upload.wikimedia.org', 'thumb.wikimedia.org', 'avatars.mds.yandex.net', 'creativecommons.org',
 })
 REDIRECTS = {301, 302, 303, 307, 308}
 HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'gzip, identity'}
@@ -30,9 +31,10 @@ TRANSLATION_PREFIXES = tuple(ipaddress.IPv6Network(prefix) for prefix in ('64:ff
 
 
 class FetchError(ValueError):
-    def __init__(self, message, *, retry_after=0):
+    def __init__(self, message, *, retry_after=0, transport=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.transport = transport or {}
 
 
 def retry_after(value) -> float:
@@ -117,7 +119,8 @@ def _response(status, headers, chunks, deadline, limit):
         return location
     if not 200 <= status < 300:
         raise FetchError(f'сайт ответил HTTP {status}',
-                         retry_after=(retry_after(headers.get('retry-after', '')) or 30) if status == 429 else 0)
+                         retry_after=(retry_after(headers.get('retry-after', '')) or 30) if status == 429 else 0,
+                         transport={'http': status, 'content_type': headers.get('content-type', '').split(';', 1)[0][:80]})
     length = headers.get('content-length', '')
     if length.isascii() and length.isdecimal() and len(length) < 12 and int(length) > limit:
         raise FetchError('ответ превышает допустимый размер')
@@ -169,7 +172,7 @@ def _fetch_direct(parsed, addresses, deadline, limit):
 
 
 def fetch(url, deadline, limit):
-    for _ in range(4):
+    for redirects in range(4):
         url = public_url(url)
         if not url:
             raise FetchError('адрес не поддерживается')
@@ -180,20 +183,29 @@ def fetch(url, deadline, limit):
         try:
             addresses = _addresses(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
         except OSError as exc:
-            raise FetchError('не удалось найти сетевой адрес сайта') from exc
+            raise FetchError('не удалось найти сетевой адрес сайта', transport={'mode': 'dns', 'host': parsed.hostname}) from exc
         proxy = getproxies()
-        if parsed.hostname in PROXY_HOSTS and (proxy.get(parsed.scheme) or proxy.get('all')) and not proxy_bypass(parsed.hostname):
-            try:
-                proxy_timeout = httpx.Timeout(timeout, connect=min(settings.web_connect_timeout, timeout))
-                with httpx.Client(headers=HEADERS, follow_redirects=False, timeout=proxy_timeout) as client:
-                    with client.stream('GET', url) as response:
-                        result = _response(response.status_code, response.headers, response.iter_raw(), deadline, limit)
-            except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError):
+        mode = 'direct'
+        try:
+            if parsed.hostname in PROXY_HOSTS and (proxy.get(parsed.scheme) or proxy.get('all')) and not proxy_bypass(parsed.hostname):
+                mode = 'proxy'
+                try:
+                    proxy_timeout = httpx.Timeout(timeout, connect=min(settings.web_connect_timeout, timeout))
+                    with httpx.Client(headers=HEADERS, follow_redirects=False, timeout=proxy_timeout) as client:
+                        with client.stream('GET', url) as response:
+                            result = _response(response.status_code, response.headers, response.iter_raw(), deadline, limit)
+                except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError):
+                    mode = 'direct_after_network_error'
+                    result = _fetch_direct(parsed, addresses, deadline, limit)
+                except (httpx.HTTPError, httpx.InvalidURL) as exc:
+                    raise FetchError('не удалось установить соединение через прокси') from exc
+            else:
                 result = _fetch_direct(parsed, addresses, deadline, limit)
-            except (httpx.HTTPError, httpx.InvalidURL) as exc:
-                raise FetchError('не удалось установить соединение через прокси') from exc
-        else:
-            result = _fetch_direct(parsed, addresses, deadline, limit)
+        except FetchError as exc:
+            exc.transport.update(mode=mode, host=parsed.hostname, redirects=redirects)
+            if parsed.path == '/.within.website':
+                exc.transport['access_challenge'] = True
+            raise
         if isinstance(result, tuple):
             content_type, data, link = result
             return PublicResponse(url, content_type, data, link)

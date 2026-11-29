@@ -104,12 +104,15 @@ def test_stock_rules_require_image_and_keep_unsplash_plus_separate():
     assert result['license']['attribution_required'] is True
     assert not license_evidence.extract_license(page, media, page_data=b'', image_on_page=False)
 
-    page = 'https://unsplash.com/photos/forest-example'
-    free = license_evidence.extract_license(page, 'https://images.unsplash.com/photo-1', page_data=b'', image_on_page=True)
-    plus = license_evidence.extract_license(page, 'https://plus.unsplash.com/premium_photo-1', page_data=b'', image_on_page=True)
+    page = 'https://unsplash.com/photos/forest-Abcde123456'
+    html = b'<p>Free to use under the <a href="/license">Unsplash License</a></p>'
+    free = license_evidence.extract_license(page, 'https://images.unsplash.com/photo-1', page_data=html, image_on_page=True)
+    plus = license_evidence.extract_license(page, 'https://plus.unsplash.com/premium_photo-1', page_data=html, image_on_page=True)
     assert free['license']['kind'] == 'unsplash'
     assert free['license']['attribution_required'] is False
     assert not plus
+    assert not license_evidence.extract_license(page, 'https://images.unsplash.com/photo-1',
+                                               page_data=b'', image_on_page=True)
 
 
 def test_freepik_403_has_specific_manual_review(monkeypatch):

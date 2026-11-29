@@ -68,6 +68,8 @@ export interface ImageCard {
   explanation?: string
   action?: string
   credit?: string
+  source_check?: { status: 'confirmed' | 'mismatch' | 'licence_unknown' | 'unavailable', url: string }
+  source_evidence?: boolean
 }
 
 export interface ImageReview {

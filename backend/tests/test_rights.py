@@ -233,7 +233,7 @@ def test_deterministic_queries_continue_and_ai_timeout_isolated(monkeypatch):
 
     def search(_client, _deadline, params):
         if 'aisha1' in params:
-            return {}
+            return {'allimages': []}
         events.append(params['gsrsearch'])
         return {}
 

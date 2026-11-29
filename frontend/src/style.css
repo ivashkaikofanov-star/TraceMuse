@@ -504,6 +504,14 @@ a, button, input, summary { outline-offset: 4px; }
 .license-card p { margin: 7px 0; }
 .license-card .license-location { text-align: center; font-size: .875rem; margin: 8px 0 16px; }
 .license-credit { margin-top: 12px; }
+.source-actions { display: grid; gap: 12px; margin-top: 16px; }
+.source-actions > button { justify-self: start; }
+.source-actions summary { cursor: pointer; }
+.source-form { display: grid; gap: 12px; margin: 12px 0 4px; }
+.source-form label { display: grid; gap: 6px; min-width: 0; font-weight: 600; }
+.source-form input { width: 100%; min-height: 43px; padding: 8px 11px; border: 1px solid var(--line-light);
+  border-radius: 8px; color: var(--text); background: #121212; font-weight: 400; }
+.source-confirmed { color: #a3eeb7; }
 .provider-choice { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
 .provider-choice select { padding: 8px 12px; color: var(--text); background: var(--panel); }
 .key-form label { display: grid; gap: 6px; }

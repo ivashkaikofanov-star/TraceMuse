@@ -16,8 +16,10 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch, list_audits, original, recover_uploads, retry_image, run_audit
+from .audits import (MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch,
+                     list_audits, original, record_source_evidence, recover_uploads, retry_image, run_audit)
 from .config import AIProvider, BACKEND_DIR, settings
+from .build_info import backend_revision, runtime_build
 from .db import connect, database_path, init_db
 from .deepseek import (active_provider, choose_provider, configure_provider, connection_settings,
                        has_key, is_configured, legacy_tls_compatibility, list_models, migrate_legacy_profile,
@@ -37,6 +39,7 @@ IntendedUse = Literal['unspecified', 'noncommercial', 'commercial', 'redistribut
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    backend_revision()
     init_db()
     migrate_legacy_profile()
     recover_uploads()
@@ -65,6 +68,10 @@ class AuditOptions(BaseModel):
 class ImageRetryOptions(BaseModel):
     use_cache: StrictBool = False
     reference_url: str | None = Field(default=None, max_length=2048)
+
+
+class SourceCheckOptions(BaseModel):
+    reference_url: str = Field(min_length=1, max_length=2048)
 
 
 class ProviderSettings(BaseModel):
@@ -100,7 +107,7 @@ async def protect_local_requests(request: Request, call_next):
 @app.get('/api/health')
 def health():
     return {'status': 'ok', 'service': 'TraceMuse API', 'database': str(database_path()),
-            'max_upload_mb': settings.max_upload_mb, 'max_files': MAX_FILES}
+            'max_upload_mb': settings.max_upload_mb, 'max_files': MAX_FILES, 'build': runtime_build()}
 
 
 @app.get('/api')
@@ -148,6 +155,28 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
     return {'items': items, 'errors': errors, **({'batch_id': batch_id} if batch_id and items else {})}
 
 
+def _bounded_multipart(request: Request, limit: int):
+    if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'multipart/form-data':
+        raise HTTPException(415, 'Загрузите файлы в формате multipart/form-data.')
+    wire_limit = limit + 512 * 1024
+    raw_length = request.headers.get('content-length')
+    if raw_length and (not raw_length.isascii() or not raw_length.isdecimal() or len(raw_length) > 12):
+        raise HTTPException(400, 'Некорректный размер запроса.')
+    if raw_length and int(raw_length) > wire_limit:
+        raise HTTPException(413, BODY_LIMIT_MESSAGE)
+    received = 0
+
+    async def bounded_receive():
+        nonlocal received
+        message = await request.receive()
+        received += len(message.get('body', b''))
+        if received > wire_limit:
+            raise MultiPartException(BODY_LIMIT_MESSAGE)
+        return message
+
+    return Request(request.scope, receive=bounded_receive)
+
+
 @app.post('/api/audits', status_code=201, openapi_extra={
     'requestBody': {'required': True, 'content': {'multipart/form-data': {'schema': {
         'type': 'object', 'required': ['files'], 'properties': {
@@ -161,27 +190,8 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
     }}}},
 })
 async def create_audits(request: Request):
-    if request.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'multipart/form-data':
-        raise HTTPException(415, 'Загрузите файлы в формате multipart/form-data.')
     limit = settings.max_upload_mb * 1024 * 1024
-    wire_limit = limit + 512 * 1024
-    raw_length = request.headers.get('content-length')
-    if raw_length and (not raw_length.isascii() or not raw_length.isdecimal() or len(raw_length) > 12):
-        raise HTTPException(400, 'Некорректный размер запроса.')
-    if raw_length and int(raw_length) > wire_limit:
-        raise HTTPException(413, BODY_LIMIT_MESSAGE)
-
-    received = 0
-
-    async def bounded_receive():
-        nonlocal received
-        message = await request.receive()
-        received += len(message.get('body', b''))
-        if received > wire_limit:
-            raise MultiPartException(BODY_LIMIT_MESSAGE)
-        return message
-
-    bounded_request = Request(request.scope, receive=bounded_receive)
+    bounded_request = _bounded_multipart(request, limit)
     try:
         async with bounded_request.form(max_files=MAX_FILES + 1, max_fields=5, max_part_size=1024) as form:
             files = form.getlist('files')
@@ -253,6 +263,36 @@ def rerun_audit(audit_id: int, options: AuditOptions = AuditOptions()):
 def rerun_image(audit_id: int, image_id: str, options: ImageRetryOptions = ImageRetryOptions()):
     try:
         return retry_image(audit_id, image_id, use_cache=options.use_cache, reference_url=options.reference_url)
+    except KeyError as exc:
+        raise HTTPException(404, 'Проверка или изображение не найдены.') from exc
+    except (ExtractionError, AuditUnavailable) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post('/api/audits/{audit_id}/images/{image_id}/source')
+def verify_image_source(audit_id: int, image_id: str, options: SourceCheckOptions):
+    if not options.reference_url.strip():
+        raise HTTPException(422, 'Укажите ссылку на страницу изображения.')
+    return rerun_image(audit_id, image_id, ImageRetryOptions(reference_url=options.reference_url.strip()))
+
+
+@app.post('/api/audits/{audit_id}/images/{image_id}/source-evidence')
+async def add_source_evidence(request: Request, audit_id: int, image_id: str):
+    limit = 10 * 1024 * 1024
+    bounded = _bounded_multipart(request, 2 * limit)
+    try:
+        async with bounded.form(max_files=2, max_fields=0) as form:
+            photo, document = form.get('photo'), form.get('document')
+            if not isinstance(photo, UploadFile) or not isinstance(document, UploadFile):
+                raise HTTPException(400, 'Прикрепите изображение и документ об условиях использования.')
+            if (photo.size or 0) > limit or (document.size or 0) > limit:
+                raise HTTPException(413, 'Размер каждого файла должен быть не больше 10 МБ.')
+            return await run_in_threadpool(record_source_evidence, audit_id, image_id,
+                                           await photo.read(limit), await document.read(limit))
+    except HTTPException as exc:
+        if exc.detail == BODY_LIMIT_MESSAGE:
+            raise HTTPException(413, BODY_LIMIT_MESSAGE) from exc
+        raise
     except KeyError as exc:
         raise HTTPException(404, 'Проверка или изображение не найдены.') from exc
     except (ExtractionError, AuditUnavailable) as exc:

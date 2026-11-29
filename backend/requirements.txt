@@ -5,6 +5,7 @@ pydantic-settings>=2.4,<3.0
 python-multipart>=0.0.22,<1
 pypdf>=6.21.4,<7
 Pillow>=12,<13
+opencv-python-headless>=4.11,<5
 defusedxml>=0.7,<1
 httpx>=0.28,<1
 reportlab>=4.4,<5

@@ -222,15 +222,38 @@ def _read(client, url, params, deadline, limit):
     return bytes(content)
 
 
+class CommonsQueryError(ValueError):
+    def __init__(self, status, code=''):
+        super().__init__(status)
+        self.status = status
+        self.code = code
+
+
+def _commons_response(response):
+    try:
+        answer = json.loads(response)
+    except (UnicodeError, ValueError) as exc:
+        raise CommonsQueryError('unexpected_response') from exc
+    if isinstance(answer, dict) and isinstance(answer.get('error'), dict):
+        code = answer['error'].get('code', '')
+        raise CommonsQueryError('api_error', code if isinstance(code, str) and re.fullmatch(r'[\w-]{1,64}', code) else '')
+    if not isinstance(answer, dict) or not isinstance(answer.get('query'), dict):
+        raise CommonsQueryError('unexpected_response')
+    return answer['query']
+
+
 def _query(client, deadline, params):
     response = _read(client, COMMONS_API, {"action": "query", **params, "format": "json"}, deadline, 1_000_000)
-    answer = json.loads(response)
-    if not isinstance(answer, dict) or "error" in answer:
-        raise ValueError("Unsuccessful Wikimedia query")
-    query = answer.get("query", {})
-    if not isinstance(query, dict):
-        raise ValueError("Unexpected Wikimedia response")
-    return query
+    if params.get('list') != 'allimages':
+        try:
+            answer = json.loads(response)
+        except (ValueError, UnicodeError) as exc:
+            raise CommonsQueryError('unexpected_response') from exc
+        if isinstance(answer, dict) and 'batchcomplete' in answer and 'query' not in answer and 'error' not in answer:
+            return {}
+        if answer == {}:  # Other callers treat an empty response as no generic suggestions.
+            return {}
+    return _commons_response(response)
 
 
 def _pages(query):

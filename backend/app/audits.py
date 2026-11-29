@@ -10,10 +10,13 @@ from typing import BinaryIO
 from uuid import UUID, uuid4
 
 from .config import settings
+from .build_info import runtime_build
 from .db import connect, database_path
 from .deepseek import analyze
-from .rights import review_images
+from .rights import _assets, review_images
 from .reverse_search import source_url
+from .photo_license import CONFIRMED_MATCHES
+from .web_images import READ_ERRORS, _image, _match
 from .evidence import check_legal, search_sources
 from .extraction import ExtractionError, OriginalImages, extract
 from .image_report import public_image_review
@@ -259,6 +262,7 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
         legal = check_legal(extracted)
         ai = analyze(extracted, sources, legal, ai_analysis, image_review=image_review)
         result = {'extraction': extracted, 'sources': sources, 'legal': legal, 'ai': ai, 'image_review': image_review,
+                  'build': runtime_build(),
                   'assessment': assessment(extracted, sources, legal, intended_use),
                   'options': {'online_search': online_search, 'ai_analysis': ai_analysis, 'intended_use': intended_use}}
         if not use_cache:
@@ -302,15 +306,32 @@ def original(audit_id: int):
         yield snapshot, row['filename']
 
 
-def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url: str | None = None) -> dict:
-    audit = get_audit(audit_id, diagnostic=True)
-    if audit is None:
+def _original_images(audit_id):
+    with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
+        path = Path(directory) / 'original'
+        with original(audit_id) as (stream, filename), path.open('wb') as copy:
+            shutil.copyfileobj(stream, copy, CHUNK_SIZE)
+        previews = {}
+        originals = OriginalImages()
+        extracted = extract(path, filename, previews=previews, original_images=originals)
+    return extracted, previews, originals
+
+
+def _image_from_audit(audit_id, image_id):
+    with connect() as conn:
+        row = conn.execute('SELECT result_json FROM audits WHERE id = ?', (audit_id,)).fetchone()
+    if row is None:
         raise KeyError(audit_id)
-    result = audit['result']
+    result = row_result(row)
     review = result.get('image_review') or {}
     previous = next((item for item in review.get('items', []) if item.get('id') == image_id), None)
     if previous is None:
         raise KeyError(image_id)
+    return result, review, previous
+
+
+def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url: str | None = None) -> dict:
+    result, review, previous = _image_from_audit(audit_id, image_id)
     if previous.get('source'):
         raise AuditUnavailable('Для этого изображения уже подтверждён источник.')
 
@@ -325,13 +346,7 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
         if urls:
             reference = (linked.get('reference') or 'Ссылки исходной проверки', urls)
 
-    with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
-        path = Path(directory) / 'original'
-        with original(audit_id) as (stream, filename), path.open('wb') as copy:
-            shutil.copyfileobj(stream, copy, CHUNK_SIZE)
-        previews = {}
-        originals = OriginalImages()
-        extracted = extract(path, filename, previews=previews, original_images=originals)
+    extracted, previews, originals = _original_images(audit_id)
     options = result.get('options') or {}
     attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
                              bool(options.get('ai_analysis')), previews, report_previews=previews,
@@ -340,6 +355,10 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
     if not attempts.get('items'):
         raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
     updated = attempts['items'][0]
+    if not image_reference and previous.get('source_check'):
+        updated['source_check'] = previous['source_check']
+    if previous.get('source_evidence'):
+        updated['source_evidence'] = previous['source_evidence']
     previous_hash = (previous.get('diagnostics') or {}).get('sha256')
     if previous_hash and previous_hash != updated['diagnostics']['sha256']:
         raise AuditUnavailable('Изображение в исходном файле изменилось. Создайте новую проверку.')
@@ -363,6 +382,44 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
             raise KeyError(image_id)
         review['checked'] = sum(item.get('search_status') not in {'disabled', 'not_started'} for item in items)
         review['status'] = 'complete' if all(item.get('search_status') == 'completed' for item in items) else 'partial'
+        conn.execute('UPDATE audits SET result_json = ? WHERE id = ?',
+                     (json.dumps(current, ensure_ascii=False, allow_nan=False), audit_id))
+    return get_audit(audit_id)
+
+
+def record_source_evidence(audit_id, image_id, photo, document):
+    _, _, previous = _image_from_audit(audit_id, image_id)
+    if previous.get('source'):
+        raise AuditUnavailable('Для этого изображения уже подтверждён источник.')
+    if not document.startswith(b'%PDF-'):
+        raise ExtractionError('Загрузите документ об условиях использования в формате PDF.')
+    extracted, previews, originals = _original_images(audit_id)
+    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+    local = originals.data.get(asset['sha256']) or previews.get(asset['sha256'])
+    if not local:
+        raise AuditUnavailable('Изображение недоступно для сверки.')
+    try:
+        reference = _image(photo)
+        sample = _image(local)
+        match = _match(asset, reference, sample['sample'], sample['visual'])
+    except READ_ERRORS as exc:
+        raise ExtractionError('Не удалось прочитать предоставленное изображение.') from exc
+    if not match or match[1] not in CONFIRMED_MATCHES:
+        raise ExtractionError('Предоставленное изображение отличается от изображения в проверке.')
+    with connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT * FROM audits WHERE id = ?', (audit_id,)).fetchone()
+        if row is None:
+            raise KeyError(audit_id)
+        current = row_result(row)
+        item = next((entry for entry in current['image_review']['items'] if entry['id'] == image_id), None)
+        if item != previous:
+            raise AuditUnavailable('Результат этой фотографии уже обновлён. Откройте текущий отчёт.')
+        item['source_evidence'] = {'status': 'provided_unverified', 'match': match[1],
+                                   'photo_sha256': reference['sha256'],
+                                   'document_sha256': hashlib.sha256(document).hexdigest()}
         conn.execute('UPDATE audits SET result_json = ? WHERE id = ?',
                      (json.dumps(current, ensure_ascii=False, allow_nan=False), audit_id))
     return get_audit(audit_id)

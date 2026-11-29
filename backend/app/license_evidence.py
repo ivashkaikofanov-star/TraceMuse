@@ -31,6 +31,12 @@ def host_matches(host, domain):
     return bool(host and (host == domain or host.endswith('.' + domain)))
 
 
+def unsplash_id(url):
+    page = urlsplit(url)
+    match = re.fullmatch(r'/photos/(?:(?:[^/]+)-)?([A-Za-z0-9_-]{11})/?', page.path)
+    return match[1] if page.hostname in {'unsplash.com', 'www.unsplash.com'} and match else None
+
+
 def field_url(value):
     if isinstance(value, dict):
         value = value.get('@id') or value.get('url')
@@ -259,7 +265,7 @@ def _commons_section(data, url):
     return result
 
 
-def _bank_rule(page_url, image_url, *, image_primary):
+def _bank_rule(page_url, image_url, *, image_primary, page_data, declarations):
     page, media = urlsplit(page_url), urlsplit(image_url)
     base = {'commercial_allowed': True, 'derivatives_distribution_allowed': True, 'restrictions': []}
     if host_matches(page.hostname, 'freepik.com') and host_matches(media.hostname, 'freepik.com'):
@@ -271,13 +277,23 @@ def _bank_rule(page_url, image_url, *, image_primary):
                     'license': base | {'kind': 'freepik_attribution', 'name': 'Только с атрибуцией · Freepik License',
                                        'attribution_required': True, 'url': FREEPIK_TERMS,
                                        'usage_note': 'Скачайте материал по действующей лицензии Freepik и добавьте подпись, указанную в ней.'}}
-    if (image_primary and page.hostname in {'unsplash.com', 'www.unsplash.com'}
-            and page.path.startswith('/photos/') and media.hostname == 'images.unsplash.com'):
-        if re.fullmatch(r'/photos/[^/]+/?', page.path):
-            return {'source': 'Правило Unsplash', 'url': UNSPLASH_TERMS,
-                    'license': base | {'kind': 'unsplash', 'name': 'Коммерческое использование разрешено · Unsplash License',
-                                       'attribution_required': False, 'url': UNSPLASH_TERMS,
-                                       'usage_note': 'Лицензия Unsplash допускает коммерческое использование. Продажа фото без существенной переработки ограничена.'}}
+    if image_primary and unsplash_id(page_url) and media.hostname == 'images.unsplash.com':
+        try:
+            document = html.fromstring(page_data or b'<html></html>')
+            free_terms = any(
+                link.get('href') in {'/license', UNSPLASH_TERMS}
+                and 'free to use' in _plain(link.getparent().text_content(), 350).casefold()
+                for link in document.xpath('//a[@href]')
+            )
+        except (ValueError, etree.Error):
+            free_terms = False
+        named = [row for _, row in declarations if urljoin(page_url, field_url(row.get('license'))) == UNSPLASH_TERMS]
+        if free_terms or named:
+            author = next((_name(row.get('creator') or row.get('author')) for row in named), '')
+            return {'source': 'Unsplash', 'url': UNSPLASH_TERMS, 'author': author,
+                    'license': base | {'kind': 'unsplash', 'name': 'Unsplash License',
+                                         'attribution_required': False, 'url': UNSPLASH_TERMS,
+                                         'usage_note': 'Продажа фото без существенной переработки и создание конкурирующей коллекции ограничены.'}}
     if page.hostname in {'www.pexels.com', 'pexels.com'} and media.hostname == 'images.pexels.com':
         item = re.fullmatch(r'/(?:[a-z-]+/)?photo/[^/]*?(\d+)/?', page.path)
         if item and media.path.startswith(f'/photos/{item[1]}/'):
@@ -335,7 +351,8 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
         except READ_ERRORS:
             pass
 
-    if image_on_page and (rule := _bank_rule(page_url, image_url, image_primary=image_primary)):
+    if image_on_page and (rule := _bank_rule(page_url, image_url, image_primary=image_primary,
+                                           page_data=page_data, declarations=declarations or [])):
         return rule
     parsed = urlsplit(page_url)
     filename = unquote(parsed.path).removeprefix('/wiki/File:').replace(' ', '_')

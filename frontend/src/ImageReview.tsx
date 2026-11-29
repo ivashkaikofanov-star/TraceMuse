@@ -3,24 +3,31 @@ import { Copy, ExternalLink } from 'lucide-react'
 import { describeError } from './api'
 import type { ImageCard, ImageReview } from './api'
 
-type Retry = (imageId: string, reference: string) => Promise<void>
+type Check = (imageId: string, input?: string | FormData) => Promise<void>
 
-function ImageResult({ card, retry }: { card: ImageCard, retry?: Retry }) {
+const sourceMessages = {
+  confirmed: 'Источник подтверждён.',
+  mismatch: 'Изображение на указанной странице отличается.',
+  licence_unknown: 'Изображение совпало. Условия лицензии не найдены.',
+  unavailable: 'Не удалось проверить страницу или её основное изображение.',
+}
+
+function ImageResult({ card, check, canRetry }: { card: ImageCard, check?: Check, canRetry?: boolean }) {
   const [copied, setCopied] = useState(false)
-  const [searching, setSearching] = useState(false)
-  const [reference, setReference] = useState('')
+  const [busy, setBusy] = useState<'source' | 'retry' | 'evidence' | null>(null)
+  const [reference, setReference] = useState(card.source_check?.url ?? '')
   const [failure, setFailure] = useState('')
 
-  async function rerun() {
-    if (!card.id || !retry) return
-    setSearching(true)
+  async function verify(input?: string | FormData) {
+    if (!card.id || !check || busy) return
+    setBusy(typeof input === 'string' ? 'source' : input ? 'evidence' : 'retry')
     setFailure('')
     try {
-      await retry(card.id, reference.trim())
+      await check(card.id, input)
     } catch (error) {
       setFailure(describeError(error))
     } finally {
-      setSearching(false)
+      setBusy(null)
     }
   }
 
@@ -37,6 +44,10 @@ function ImageResult({ card, retry }: { card: ImageCard, retry?: Retry }) {
   return <article className="license-card">
     {card.image && <img src={`data:image/jpeg;base64,${card.image}`} alt="Исходное изображение" loading="lazy" />}
     {card.locations.length > 0 && <p className="license-location">{card.locations.join(' / ')}</p>}
+    {card.source_check && <p role="status" className={card.source_check.status === 'confirmed' ? 'source-confirmed' : undefined}>
+      {sourceMessages[card.source_check.status]}
+    </p>}
+    {card.source_evidence && <p role="status">Фото совпало. Сведения о документе добавлены в диагностику. Условия требуют независимой проверки.</p>}
     {card.status === 'failed' ? <p>Поиск не удалось осуществить.</p>
       : card.status === 'not_found' ? <p><strong>Источник лицензии:</strong> Не найден.</p>
       : <>
@@ -53,25 +64,46 @@ function ImageResult({ card, retry }: { card: ImageCard, retry?: Retry }) {
           </button>
         </div>}
       </>}
-    {retry && card.id && (card.status === 'failed' || card.status === 'not_found') &&
-      <form onSubmit={event => { event.preventDefault(); void rerun() }} aria-busy={searching}>
-        <p><button className="button button-secondary button-compact" type="submit" disabled={searching}>
-          {searching ? 'Ищем источники…' : 'Повторить поиск'}
-        </button></p>
-        <details>
+    {check && card.id && (card.status === 'failed' || card.status === 'not_found') &&
+      <div className="source-actions">
+        {canRetry && <button className="button button-secondary button-compact" type="button" disabled={busy !== null}
+          onClick={() => { void verify() }}>
+          {busy === 'retry' ? 'Ищем источники…' : 'Повторить поиск'}
+        </button>}
+        <details open={card.source_check ? true : undefined}>
           <summary>Указать ссылку на источник</summary>
-          <label>Страница изображения <input type="url" value={reference}
-            onChange={event => setReference(event.target.value)} disabled={searching} /></label>
+          <form className="source-form" aria-busy={busy === 'source'}
+            onSubmit={event => { event.preventDefault(); if (reference.trim()) void verify(reference.trim()) }}>
+            <label>
+              Ссылка на страницу исходного изображения
+              <input type="url" value={reference} required maxLength={2048}
+                onChange={event => setReference(event.target.value)} disabled={busy !== null} />
+            </label>
+            <button className="button button-primary" type="submit" disabled={busy !== null || !reference.trim()}>
+              {busy === 'source' ? 'Проверяем источник…' : 'Проверить источник'}
+            </button>
+          </form>
         </details>
+        {card.source_check?.status === 'unavailable' && <details>
+          <summary>Предоставить оригинал и документ</summary>
+          <form className="source-form" aria-busy={busy === 'evidence'}
+            onSubmit={event => { event.preventDefault(); void verify(new FormData(event.currentTarget)) }}>
+            <label>Исходная фотография<input type="file" name="photo" accept="image/jpeg,image/png,image/webp" required disabled={busy !== null} /></label>
+            <label>Условия использования в PDF<input type="file" name="document" accept="application/pdf" required disabled={busy !== null} /></label>
+            <button className="button button-secondary" type="submit" disabled={busy !== null}>
+              {busy === 'evidence' ? 'Сверяем фотографию…' : 'Сверить фотографию и добавить сведения'}
+            </button>
+          </form>
+        </details>}
         {failure && <p role="alert">{failure}</p>}
-      </form>}
+      </div>}
   </article>
 }
 
-export function ImageReviewSection({ review, retry }: { review: ImageReview, retry?: Retry }) {
+export function ImageReviewSection({ review, check, canRetry }: { review: ImageReview, check?: Check, canRetry?: boolean }) {
   if (!review.cards.length) return null
   return <section className="panel result-panel" aria-label="Права на изображения">
     <div className="section-heading"><h2>Права на изображения</h2></div>
-    {review.cards.map((card, index) => <ImageResult key={card.id ?? index} card={card} retry={retry} />)}
+    {review.cards.map((card, index) => <ImageResult key={card.id ?? index} card={card} check={check} canRetry={canRetry} />)}
   </section>
 }

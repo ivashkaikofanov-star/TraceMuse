@@ -24,7 +24,7 @@ from PicImageSearch.exceptions import ParsingError
 
 from .config import BACKEND_DIR, settings
 from .evidence import _plain, _read
-from .license_evidence import host_matches
+from .license_evidence import host_matches, unsplash_id
 from .public_web import public_url, retry_after
 
 YANDEX_HOSTS = {'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru'}
@@ -35,7 +35,7 @@ LENS_WORKER = BACKEND_DIR / 'lens_worker.py'
 MAX_RESULTS = 40
 _RATE_LIMIT = {}
 _RATE_LOCK = Lock()
-LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com')
+LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com', 'flickr.com')
 IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'vk.com', 'mavink.com', 'sprashivalka.com', 'pinimg.com',
                  'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru', 'ai.google', 'lens.google.com',
                  'images.google.com', 'www.google.com')
@@ -113,6 +113,14 @@ def source_key(url):
             return 'freepik/magnific', card[1], card[2], card[3]
     if host == 'pexels.com' and (card := re.fullmatch(r'/(?:[a-z-]+/)?photo/[^/]*?(\d+)', path)):
         return host, 'photo', card[1]
+    if host == 'flickr.com':
+        if card := re.fullmatch(r'/photos/[^/]+/(\d+)', path):
+            return host, 'photo', card[1]
+        photo_id = dict(parse_qsl(parsed.query)).get('id', '')
+        if path == '/photo.gne' and re.fullmatch(r'\d{1,24}', photo_id):
+            return host, 'photo', photo_id
+    if photo_id := unsplash_id(url):
+        return 'unsplash.com', 'photo', photo_id
     if host == 'backiee.com' and (card := re.fullmatch(r'/wallpaper/[^/]+/(\d+)', path)):
         return host, 'wallpaper', card[1]
     return host, parsed.path.rstrip('/'), tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True)))

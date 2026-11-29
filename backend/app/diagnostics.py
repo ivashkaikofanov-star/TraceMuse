@@ -9,7 +9,7 @@ import socket
 import ssl
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from hashlib import sha256
+from hashlib import sha1, sha256
 from importlib.metadata import PackageNotFoundError, version
 from io import BytesIO
 from pathlib import Path
@@ -21,8 +21,9 @@ import httpx
 from PIL import Image, ImageDraw
 
 from .audits import get_audit, run_audit
+from . import commons
 from .config import BACKEND_DIR
-from .db import init_db
+from .db import database_path, init_db
 from .deepseek import (active_provider, connection_settings, has_key, list_models,
                        migrate_legacy_profile, provider_override, test_connection)
 from .evidence import COMMONS_API, HTTP_HEADERS
@@ -31,6 +32,8 @@ from .license_evidence import _exiftool_executable
 from .public_web import FetchError, fetch
 from .report import render_pdf
 from .reverse_search import _lens_python, search_previews
+from .rights import _commons_hash, _outcome, _state
+from .image_report import image_cards
 
 
 def _exiftool():
@@ -67,6 +70,36 @@ def _commons():
     except (httpx.HTTPError, ValueError) as exc:
         return 'error', type(exc).__name__
     return 'error', 'Неожиданный ответ API.'
+
+
+def commons_control():
+    # These expectations are only used by the owner diagnostic command.
+    controls = [('Autumn_Forest_and_wood_trees_01.jpg', 'cc_by'),
+                ('Landscape_of_lake.jpg', 'cc_by_sa'),
+                ('!_Bright_Lights_Ceiling_!.jpg', 'cc0')]
+    results = []
+    with httpx.Client(headers=HTTP_HEADERS, follow_redirects=False) as client:
+        for filename, expected in controls:
+            result = {'file': filename, 'expected': expected, 'status': 'unavailable'}
+            results.append(result)
+            try:
+                info, material = commons.card(commons._file_url('File:' + filename), monotonic() + 12, fetch)
+                result.update(card=material['url'], original=material.get('media_url'), author=material['author'],
+                              dimensions=[info.get('width'), info.get('height')], size=info.get('size'))
+                data = fetch(result['original'], monotonic() + 12, 10_000_000).data
+                digest = sha1(data).hexdigest()
+                result.update(sha1=digest, sha256=sha256(data).hexdigest(), imageinfo_sha1=info.get('sha1'),
+                              imageinfo_match=digest == info.get('sha1'))
+                state = _state()
+                asset = {'id': 'control', 'name': filename, 'locations': [], 'sha1': digest, 'sha256': result['sha256']}
+                detail = _commons_hash(client, monotonic() + 12, asset, state['materials'])
+                item = _outcome(asset, state, 'commercial', None, 'completed')
+                result.update(exact=detail, card_result=image_cards({'items': [item]})[0],
+                              status='ok' if result['imageinfo_match'] and detail['status'] == 'licence_confirmed'
+                              and item['rights']['category'] == expected else 'failed')
+            except (ValueError, TypeError, httpx.HTTPError, OSError) as exc:
+                result['error'] = str(exc) if isinstance(exc, FetchError) else type(exc).__name__
+    return {'passed': sum(result['status'] == 'ok' for result in results), 'total': len(controls), 'files': results}
 
 
 def search_checks() -> list[dict]:
@@ -112,17 +145,22 @@ def _audit_summary(audit):
             'rights': (item.get('rights') or {}).get('category'), 'source_host': host(item.get('source_url')),
             'matches': [{'host': host(link.get('url')), 'match': link.get('match_kind'),
                          'terms_failed': bool(link.get('terms_failed'))} for link in item.get('web_matches', [])],
-            'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message', 'returned', 'usable', 'details')}
+            'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message', 'returned', 'usable', 'details',
+                                                       'pages_checked', 'media_checked', 'verified_matches', 'licence_confirmed')}
                         for row in item.get('reverse_attempts', [])],
-            'pages': [{'host': host(page.get('url')), 'status': page.get('status'), 'reason': page.get('reason')}
+            'pages': [{'host': host(page.get('url')), 'status': page.get('status'), 'reason': page.get('reason'),
+                       'media_checked': page.get('media_checked'), 'transport': page.get('transport')}
                       for page in data.get('pages', [])],
             'candidates': len(data.get('candidates', [])), 'commons': data.get('commons'),
+            'commons_detail': data.get('commons_detail'),
+            'image': {key: data.get(key) for key in ('sha1', 'sha256', 'format', 'width', 'height')},
+            'source_check': (item.get('source_check') or {}).get('status'),
             'text': data.get('text'), 'gaps': data.get('gaps'), 'resolution': data.get('resolution'),
             'metadata': (data.get('metadata') or {}).get('status'),
             'blocking_gaps': data.get('blocking_gaps'), 'catalogs': data.get('catalogs'),
             'watermark': data.get('watermark'), 'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
         })
-    return {'available': True, 'options': result.get('options', {}), 'images': items}
+    return {'available': True, 'options': result.get('options', {}), 'build': result.get('build'), 'images': items}
 
 
 def _version(name):
@@ -141,10 +179,18 @@ def _environment():
     except (OSError, subprocess.SubprocessError):
         repo, dirty = None, None
     roots = len(ssl.enum_certificates('ROOT')) if os.name == 'nt' else None
+    frontend = BACKEND_DIR.parent / 'frontend/dist/index.html'
+    db = database_path().resolve()
+    try:
+        db_location = db.relative_to(BACKEND_DIR.parent).as_posix()
+    except ValueError:
+        db_location = f'<external>/{db.name}'
     return {'platform': platform.system(), 'python': platform.python_version(), 'virtualenv': bool(os.sys.prefix != os.sys.base_prefix),
             'git_head': repo, 'git_dirty': dirty, 'windows_root_count': roots, 'proxy_configured': bool(getproxies()),
             'lens_venv': _lens_python().is_file(), 'browser_override': bool(os.getenv('TRACEMUSE_LENS_BROWSER')),
-            'frontend_built': (BACKEND_DIR.parent / 'frontend/dist/index.html').is_file(),
+            'frontend_built': frontend.is_file(),
+            'frontend_index_sha256': sha256(frontend.read_bytes()).hexdigest() if frontend.is_file() else None,
+            'database': db_location,
             'packages': {name: _version(name) for name in ('fastapi', 'httpx', 'PicImageSearch', 'pillow', 'extruct')}}
 
 
@@ -153,10 +199,14 @@ def main():
     parser.add_argument('--audit-id', type=int, default=24)
     parser.add_argument('--live', action='store_true')
     parser.add_argument('--ai-search', action='store_true')
+    parser.add_argument('--commons-control', action='store_true')
     parser.add_argument('--presentation', type=Path)
     parser.add_argument('--reference', type=Path)
     parser.add_argument('--pdf', type=Path)
     args = parser.parse_args()
+    if args.commons_control:
+        print(json.dumps({'environment': _environment(), 'commons_control': commons_control()}, ensure_ascii=True, indent=2))
+        return
     if args.presentation and not args.live or (args.reference or args.pdf or args.ai_search) and not args.presentation:
         parser.error('--presentation requires --live, --reference and --pdf require --presentation')
     init_db()
