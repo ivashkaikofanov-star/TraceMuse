@@ -57,16 +57,33 @@ class ExtractionError(ValueError):
 
 
 class OriginalImages:
-    """Keep the original encoded bytes within a single audit memory budget."""
+    """Keep encoded originals and bounded verification copies for larger audits."""
 
     def __init__(self):
         self.data: dict[str, bytes] = {}
+        self.copies: dict[str, bytes] = {}
         self.remaining = 24 * MIB
+        self.copy_remaining = 10 * MIB
 
     def add(self, key: str, data: bytes) -> None:
-        if key not in self.data and len(data) <= self.remaining:
+        if key in self.data or key in self.copies:
+            return
+        if len(data) <= self.remaining:
             self.data[key] = data
             self.remaining -= len(data)
+            return
+        if self.copy_remaining <= 0:
+            return
+        try:
+            with Image.open(io.BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
+                if image.width * image.height > MAX_PIXELS:
+                    return
+                copy = jpeg_preview(normalized(image), 1440, quality=88)
+        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+            return
+        if len(copy) <= self.copy_remaining:
+            self.copies[key] = copy
+            self.copy_remaining -= len(copy)
 
 
 class Result:
@@ -206,14 +223,14 @@ def pixel_hash(image: Image.Image) -> str:
     return hashlib.sha256(struct.pack('>II', *image.size) + image.convert('RGBA').tobytes()).hexdigest()
 
 
-def jpeg_preview(image: Image.Image, side: int) -> bytes:
+def jpeg_preview(image: Image.Image, side: int, *, quality=78) -> bytes:
     scale = min(1, side / max(image.size))
     size = tuple(max(1, round(dim * scale)) for dim in image.size)
     preview = image.resize(size, Image.Resampling.LANCZOS).convert('RGBA')
     background = Image.new('RGB', preview.size, 'white')
     background.paste(preview, mask=preview.getchannel('A'))
     with io.BytesIO() as buffer:
-        background.save(buffer, format='JPEG', quality=78)
+        background.save(buffer, format='JPEG', quality=quality)
         return buffer.getvalue()
 
 

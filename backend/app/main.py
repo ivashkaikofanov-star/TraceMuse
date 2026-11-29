@@ -17,7 +17,7 @@ from starlette.formparsers import MultiPartException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .audits import (MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch,
-                     list_audits, original, record_source_evidence, recover_uploads, retry_image, run_audit)
+                     list_audits, manual_search_image, original, record_source_evidence, recover_uploads, retry_image, run_audit)
 from .config import AIProvider, BACKEND_DIR, settings
 from .build_info import backend_revision, runtime_build
 from .db import connect, database_path, init_db
@@ -274,6 +274,19 @@ def verify_image_source(audit_id: int, image_id: str, options: SourceCheckOption
     if not options.reference_url.strip():
         raise HTTPException(422, 'Укажите ссылку на страницу изображения.')
     return rerun_image(audit_id, image_id, ImageRetryOptions(reference_url=options.reference_url.strip()))
+
+
+@app.get('/api/audits/{audit_id}/images/{image_id}/search-image')
+def search_image_download(audit_id: int, image_id: str):
+    try:
+        data = manual_search_image(audit_id, image_id)
+    except KeyError as exc:
+        raise HTTPException(404, 'Проверка или изображение не найдены.') from exc
+    except (ExtractionError, AuditUnavailable) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    return Response(data, media_type='image/jpeg',
+                    headers={'Content-Disposition': 'attachment; filename="TraceMuse-search.jpg"',
+                             'Cache-Control': 'no-store'})
 
 
 @app.post('/api/audits/{audit_id}/images/{image_id}/source-evidence')

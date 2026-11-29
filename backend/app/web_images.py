@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageStat
 
 from . import commons
 from .evidence import PlainText, _plain
-from .extraction import image_phash, pixel_hash
+from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, image_phash, pixel_hash
 from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
@@ -109,6 +109,25 @@ class ImagePage(HTMLParser):
 
 def _sample(image):
     return image.convert('RGB').resize((96, 96), Image.Resampling.LANCZOS)
+
+
+def source_visual(asset, report_previews):
+    if '_source_visual' not in asset:
+        asset['_source_visual'] = (None, None)
+        original = asset.get('_comparison_bytes')
+        for data, geometry in ((original, True), (report_previews.get(asset['sha256']), False)):
+            if not data:
+                continue
+            try:
+                with Image.open(BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
+                    if image.width * image.height > MAX_LOCAL_PIXELS:
+                        continue
+                    view = normalized(image)
+                    asset['_source_visual'] = (_sample(view), Geometry(view) if geometry else None)
+                    break
+            except READ_ERRORS:
+                continue
+    return asset['_source_visual']
 
 
 def _image(data):
@@ -461,15 +480,7 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
     if not targets:
         return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
     image_hints = image_hints or {}
-    samples, visuals = {}, {}
-    for asset in assets:
-        if data := previews.get(asset['sha256']):
-            try:
-                with Image.open(BytesIO(data), formats=('JPEG',)) as image:
-                    samples[asset['sha256']] = _sample(image)
-                    visuals[asset['sha256']] = Geometry(image)
-            except READ_ERRORS:
-                pass
+    samples = {asset['sha256']: source_visual(asset, previews) for asset in assets}
     deadline = min(deadline, monotonic() + 26) if deadline is not None else monotonic() + 35
     fetch_deadline = min(deadline, monotonic() + 18)
     by_image, checks = {}, []
@@ -484,7 +495,7 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
             for candidate in candidates:
                 for asset in assets:
                     sha = asset['sha256']
-                    if result := _match(asset, candidate, samples.get(sha), visuals.get(sha)):
+                    if result := _match(asset, candidate, *samples[sha]):
                         matches = True
                         api_match |= bool(candidate.get('api_sha1'))
                         by_image.setdefault(sha, []).append((result, candidate, check['url']))

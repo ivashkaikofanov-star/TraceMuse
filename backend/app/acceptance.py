@@ -1,0 +1,256 @@
+"""Generate verified Commons fixtures and exercise TraceMuse over real HTTP."""
+
+import argparse
+import json
+import os
+from contextlib import contextmanager
+from hashlib import sha1, sha256
+from io import BytesIO
+from pathlib import Path
+from tempfile import TemporaryDirectory, mkdtemp
+from threading import Thread
+from time import monotonic, sleep
+from zipfile import ZipFile
+
+import httpx
+import uvicorn
+from PIL import Image
+from pypdf import PdfReader
+
+from . import commons
+from .config import BACKEND_DIR, settings
+from .diagnostics import _audit_summary
+from .public_web import fetch
+from .reverse_search import source_key
+from .visual_match import normalized
+
+# Independent test expectations. Production search does not import this module.
+CONTROLS = (
+    ('Autumn_Forest_and_wood_trees_01.jpg', 'cc_by', 'Scott Wylie',
+     'fe8e6a7b9faa6d17bb1bd197abf97c468626aa8080218502dbd053f9f68ba0b0'),
+    ('Landscape_of_lake.jpg', 'cc_by_sa', 'Toad40',
+     '767c613bc8ac891b42ab2f4beb122c3460b4eb023c25c10fae93034b7741a7be'),
+    ('!_Bright_Lights_Ceiling_!.jpg', 'cc0', 'Accusedtoppat',
+     '3d827f1b6f588ec1d897d2a52ee5b2f8ea848d0f35736a9377ad0a9760dd5436'),
+)
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=True, indent=2) + '\n', encoding='utf-8')
+
+
+def create_controls(directory):
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    exact = Presentation()
+    reduced = Presentation()
+    references = Presentation()
+    reference_slide = references.slides.add_slide(references.slide_layouts[6])
+    sources = reference_slide.shapes.add_textbox(Inches(0.5), Inches(0.5), Inches(9), Inches(5)).text_frame
+    manifest = []
+    for index, (filename, kind, author, expected_hash) in enumerate(CONTROLS, 1):
+        info, material = commons.card(commons._file_url('File:' + filename), monotonic() + 18, fetch)
+        data = fetch(material['media_url'], monotonic() + 25, 10_000_000).data
+        digest = sha256(data).hexdigest()
+        if digest != expected_hash or sha1(data).hexdigest() != info.get('sha1'):
+            raise ValueError(f'Commons checksum mismatch for {filename}')
+        if material['license'].get('kind') != kind or material['author'] != author:
+            raise ValueError(f'Commons metadata changed for {filename}')
+        original = directory / f'0{index}-{filename}'
+        original.write_bytes(data)
+        with Image.open(BytesIO(data)) as picture:
+            if picture.format != 'JPEG':
+                raise ValueError(f'Expected a JPEG for {filename}')
+            variant = normalized(picture).convert('RGB')
+            variant.thumbnail((510, 510), Image.Resampling.LANCZOS)
+            buffer = BytesIO()
+            variant.save(buffer, 'JPEG', quality=62)
+        recompressed = buffer.getvalue()
+        variant_hash = sha256(recompressed).hexdigest()
+        if variant_hash == digest or len(recompressed) >= len(data):
+            raise ValueError(f'Recompressed fixture did not reduce {filename}')
+        for deck, payload in ((exact, data), (reduced, recompressed)):
+            slide = deck.slides.add_slide(deck.slide_layouts[6])
+            slide.shapes.add_picture(BytesIO(payload), Inches(1), Inches(1), width=Inches(7.5))
+        paragraph = sources.add_paragraph()
+        link = paragraph.add_run()
+        link.text = filename
+        link.hyperlink.address = material['url']
+        manifest.append({'file': original.name, 'source': material['url'], 'original_url': material['media_url'],
+                         'license': kind, 'license_url': material['license']['url'], 'author': author,
+                         'sha1': info['sha1'], 'sha256': digest, 'recompressed_sha256': variant_hash})
+    decks = (('originals.pptx', exact, 'sha256'), ('recompressed.pptx', reduced, 'recompressed_sha256'))
+    for filename, deck, hash_field in decks:
+        path = directory / filename
+        deck.save(path)
+        with ZipFile(path) as archive:
+            media_hashes = [sha256(archive.read(f'ppt/media/image{i}.jpg')).hexdigest()
+                            for i in range(1, len(manifest) + 1)]
+        if media_hashes != [row[hash_field] for row in manifest]:
+            raise ValueError(f'Unexpected image bytes in {filename}')
+    references.save(directory / 'sources.pptx')
+    write_json(directory / 'expected.json', manifest)
+    return manifest
+
+
+@contextmanager
+def local_server(database):
+    # This command runs in its own process and uses a disposable database.
+    settings.database_path = str(database)
+    settings.ai_provider = 'off'
+    os.environ['AI_PROVIDER'] = 'off'
+    server = uvicorn.Server(uvicorn.Config('app.main:app', host='127.0.0.1', port=0, loop='asyncio',
+                                           proxy_headers=False, access_log=False, log_level='warning'))
+    thread = Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        deadline = monotonic() + 15
+        while not server.started:
+            if not thread.is_alive() or monotonic() >= deadline:
+                raise RuntimeError('Could not start the local TraceMuse server')
+            sleep(0.05)
+        port = server.servers[0].sockets[0].getsockname()[1]
+        with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False, timeout=600) as client:
+            client.get('/api/health').raise_for_status()
+            yield client
+    finally:
+        server.should_exit = True
+        thread.join(timeout=15)
+
+
+def upload(client, files, *, reference=None, reverse=False):
+    parts = [('files', (file.name, file.read_bytes())) for file in files]
+    if reference:
+        parts.append(('reference', (reference.name, reference.read_bytes())))
+    data = {'online_search': 'true', 'reverse_search': str(reverse).lower(),
+            'ai_analysis': 'false', 'use_cache': 'false', 'intended_use': 'commercial'}
+    response = client.post('/api/audits', files=parts, data=data)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get('errors') or len(payload.get('items', [])) != len(files):
+        raise ValueError(f"Audit upload returned {len(payload.get('items', []))} items for {len(files)} files")
+    return payload
+
+
+def pdf_links(data):
+    pages = PdfReader(BytesIO(data)).pages
+    links = set()
+    for page in pages:
+        for annotation in page.get('/Annots', []):
+            if uri := annotation.get_object().get('/A', {}).get('/URI'):
+                links.add(source_key(uri))
+    if not len(pages):
+        raise ValueError('PDF contained no pages')
+    return links
+
+
+def run_case(client, directory, label, files, manifest=None, *, reference=None, reverse=False, hash_field='sha256'):
+    started = monotonic()
+    result = {'status': 'FAIL', 'audits': [], 'pdfs': [], 'seconds': 0,
+              'confirmed': 0, 'expected': len(manifest) if manifest is not None else None}
+    expected = {row[hash_field]: row for row in manifest or []}
+    seen = set()
+    try:
+        payload = upload(client, files, reference=reference, reverse=reverse)
+        passed = True
+        pdf_passed = True
+        batch_links = set()
+        for index, audit in enumerate(payload['items'], 1):
+            endpoint = f"/api/audits/{audit['id']}"
+            public = client.get(endpoint).raise_for_status().json()
+            raw = client.get(endpoint + '/report.json').raise_for_status().json()
+            detail = _audit_summary(raw)
+            options = detail['options']
+            passed &= options.get('ai_analysis') is False and options.get('use_cache') is False
+            passed &= options.get('online_search') is True and bool(options.get('reverse_search')) == reverse
+            cards = {card.get('id'): card for card in public['result']['image_review']['cards']}
+            sources = set()
+            for image in raw['result']['image_review']['items']:
+                source = image.get('source') or {}
+                card = cards.get(image['id'], {})
+                if url := card.get('source_url'):
+                    sources.add(source_key(url))
+                if manifest is None:
+                    result['confirmed'] += bool(url)
+                    continue
+                digest = image['diagnostics']['sha256']
+                wanted = expected.get(digest)
+                if not wanted or digest in seen:
+                    passed = False
+                    continue
+                seen.add(digest)
+                licence = (source.get('license') or {}).get('kind')
+                if (licence == wanted['license'] and source.get('author') == wanted['author']
+                    and url and source_key(url) == source_key(wanted['source'])
+                    and (licence == 'cc0' or wanted['author'] in card.get('credit', ''))):
+                    result['confirmed'] += 1
+            result['audits'].append(detail)
+            data = client.get(endpoint + '/report.pdf').raise_for_status().content
+            filename = f'{label}-{index}.pdf' if len(files) > 1 else f'{label}.pdf'
+            (directory / filename).write_bytes(data)
+            pdf_passed &= pdf_links(data) == sources
+            result['pdfs'].append(filename)
+            batch_links.update(sources)
+        if batch_id := payload.get('batch_id'):
+            data = client.get(f'/api/batches/{batch_id}/report.pdf').raise_for_status().content
+            (directory / f'{label}-batch.pdf').write_bytes(data)
+            pdf_passed &= pdf_links(data) == batch_links
+            result['pdfs'].append(f'{label}-batch.pdf')
+        result['pdf_status'] = 'PASS' if pdf_passed else 'FAIL'
+        if manifest is None:
+            result['status'] = 'DIAGNOSTIC' if passed and pdf_passed else 'FAIL'
+        elif passed and seen == expected.keys() and result['confirmed'] == len(expected) and pdf_passed:
+            result['status'] = 'PASS'
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
+        result['error'] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+    result['seconds'] = round(monotonic() - started, 1)
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--output', type=Path, default=BACKEND_DIR.parent / 'test-artifacts' / 'control')
+    parser.add_argument('--presentation', type=Path, action='append', default=[])
+    args = parser.parse_args()
+    args.output.mkdir(parents=True, exist_ok=True)
+    directory = Path(mkdtemp(prefix='run-', dir=args.output.resolve()))
+    print(directory, flush=True)
+    report = {'stages': {}}
+    stages = report['stages']
+    try:
+        controls = create_controls(directory)
+        stages['fixtures'] = {'status': 'PASS', 'total': len(controls)}
+        print('PASS fixtures', flush=True)
+        with TemporaryDirectory(prefix='tracemuse-acceptance-') as temporary, local_server(Path(temporary) / 'test.sqlite3') as client:
+            report['build'] = client.get('/api/health').raise_for_status().json().get('build')
+            cases = [
+                ('A-jpg', [directory / row['file'] for row in controls], {}, 'sha256'),
+                ('B-originals', [directory / 'originals.pptx'], {}, 'sha256'),
+                ('C-with-sources', [directory / 'recompressed.pptx'], {'reference': directory / 'sources.pptx'},
+                 'recompressed_sha256'),
+                ('D-blind', [directory / 'recompressed.pptx'], {'reverse': True}, 'recompressed_sha256'),
+            ]
+            for label, files, options, field in cases:
+                result = run_case(client, directory, label, files, controls, hash_field=field, **options)
+                stages[label] = result
+                print(f"{result['status']} {label} {result['confirmed']}/{result['expected']}", flush=True)
+            for index, file in enumerate(args.presentation, 1):
+                label = f'user-{index}'
+                result = run_case(client, directory, label, [file], reverse=True)
+                stages[label] = result | {'file': file.name}
+                print(f"{result['status']} {label} {result['confirmed']}", flush=True)
+            stages['E-pdf'] = {'status': 'PASS' if all(stages[label].get('pdf_status') == 'PASS'
+                                                        for label, *_ in cases) else 'FAIL'}
+            print(f"{stages['E-pdf']['status']} E-pdf", flush=True)
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError, KeyError, httpx.HTTPError) as exc:
+        stage = 'server' if 'fixtures' in stages else 'fixtures'
+        stages[stage] = {'status': 'FAIL', 'error': str(exc)}
+        print(f'FAIL {stage}: {exc}', flush=True)
+    finally:
+        write_json(directory / 'diagnostics.json', report)
+    return 1 if any(stage['status'] == 'FAIL' for stage in stages.values()) else 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

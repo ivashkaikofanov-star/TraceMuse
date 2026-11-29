@@ -12,7 +12,9 @@ const sourceMessages = {
   unavailable: 'Не удалось проверить страницу или её основное изображение.',
 }
 
-function ImageResult({ card, check, canRetry }: { card: ImageCard, check?: Check, canRetry?: boolean }) {
+function ImageResult({ card, check, canRetry, auditId }: {
+  card: ImageCard, check?: Check, canRetry?: boolean, auditId: number
+}) {
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState<'source' | 'retry' | 'evidence' | null>(null)
   const [reference, setReference] = useState(card.source_check?.url ?? '')
@@ -70,6 +72,20 @@ function ImageResult({ card, check, canRetry }: { card: ImageCard, check?: Check
           onClick={() => { void verify() }}>
           {busy === 'retry' ? 'Ищем источники…' : 'Повторить поиск'}
         </button>}
+        {card.image && <details>
+          <summary>Поиск по картинке в браузере</summary>
+          <p>Скачайте фото, загрузите его в Google Картинки и вставьте ссылку на найденную страницу ниже.</p>
+          <div className="button-group">
+            <a className="button button-secondary button-compact"
+              href={`/api/audits/${auditId}/images/${encodeURIComponent(card.id)}/search-image`} download>
+              Скачать фото
+            </a>
+            <a className="button button-secondary button-compact" href="https://www.google.com/imghp"
+              target="_blank" rel="noreferrer">
+              Открыть Google Картинки <ExternalLink size={14} aria-hidden="true" />
+            </a>
+          </div>
+        </details>}
         <details open={card.source_check ? true : undefined}>
           <summary>Указать ссылку на источник</summary>
           <form className="source-form" aria-busy={busy === 'source'}
@@ -100,10 +116,13 @@ function ImageResult({ card, check, canRetry }: { card: ImageCard, check?: Check
   </article>
 }
 
-export function ImageReviewSection({ review, check, canRetry }: { review: ImageReview, check?: Check, canRetry?: boolean }) {
+export function ImageReviewSection({ review, check, canRetry, auditId }: {
+  review: ImageReview, check?: Check, canRetry?: boolean, auditId: number
+}) {
   if (!review.cards.length) return null
   return <section className="panel result-panel" aria-label="Права на изображения">
     <div className="section-heading"><h2>Права на изображения</h2></div>
-    {review.cards.map((card, index) => <ImageResult key={card.id ?? index} card={card} check={check} canRetry={canRetry} />)}
+    {review.cards.map((card, index) => <ImageResult key={card.id ?? index} card={card} check={check}
+      canRetry={canRetry} auditId={auditId} />)}
   </section>
 }

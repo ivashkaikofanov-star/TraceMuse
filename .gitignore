@@ -15,3 +15,5 @@ backend/data/*
 .pytest_cache/
 *.tsbuildinfo
 /tracemuse-diagnostics.json
+
+/test-artifacts/

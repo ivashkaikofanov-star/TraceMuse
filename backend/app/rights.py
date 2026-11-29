@@ -24,6 +24,7 @@ from .license_evidence import _exiftool_executable, _image_metadata, field_url
 from .public_web import FetchError, retry_after
 from .photo_license import CONFIRMED_MATCHES, commercial_conditions, photo_credit
 from .reverse_search import NAMES, LICENSE_SITES, license_links, search_previews, source_key, source_url
+from .visual_match import normalized
 from .watermark import watermark_hints
 
 NETWORK_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError)
@@ -209,7 +210,7 @@ def _indexed_source(media_url):
         # and whether the provider's corresponding card is available.
         return media_url
     if parsed.hostname in {'upload.wikimedia.org', 'thumb.wikimedia.org'}:
-        if match := re.match(r'^/wikipedia/commons/(?:thumb/)?[a-f]/[a-f0-9]{2}/([^/]+)', path):
+        if match := re.match(r'^/wikipedia/commons/(?:thumb/)?[a-f0-9]/[a-f0-9]{2}/([^/]+)', path):
             return 'https://commons.wikimedia.org/wiki/File:' + quote(match[1])
     if parsed.hostname == 'images.pexels.com':
         if match := re.match(r'^/photos/(\d+)/', path):
@@ -227,44 +228,44 @@ def _reverse(asset, search_image, previews, state, read, engine):
     sha = asset['sha256']
     result = search_previews({sha: search_image}, provider=engine)[sha]
     links = license_links(result.matches)
+    indexed = {}
+    for row in result.matches:
+        if (media := row.get('original_image')) and (source := _indexed_source(media)):
+            indexed.setdefault(source_key(source), {'url': source, 'title': 'Адрес из индекса изображений',
+                                                    'original_image': media})
+    # A provider can index a Commons category or a syndicated copy rather than
+    # the file card. Check recoverable primary cards within the normal budget.
+    ordered = dict(list(indexed.items())[:CANDIDATE_BATCH])
+    for link in links:
+        ordered.setdefault(source_key(link['url']), link)
     attempt_rows = [attempt | {'seconds': round(monotonic() - started, 2),
-                               'returned': len(result.matches), 'usable': len(links)}
+                               'returned': len(result.matches), 'usable': len(ordered),
+                               'indexed_sources': len(indexed)}
                     for attempt in result.attempts]
     state['attempts'].extend(attempt_rows)
     state['engines'].append(result.status)
     if result.status == 'unavailable':
         state['gaps'].append(engine + '_unavailable')
     state['candidates'].extend({'provider': NAMES[engine], 'url': link['url'], 'title': link['title']}
-                               for link in links)
+                               for link in ordered.values())
     checked = {source_key(page['url']) for page in state['pages'] if page['status'] in {'checked', 'matched'}}
-    links = [link for link in links if source_key(link['url']) not in checked]
-    if len(links) > CANDIDATES_PER_ENGINE:
+    pending = [link for key, link in ordered.items() if key not in checked]
+    if len(pending) > CANDIDATES_PER_ENGINE:
         state['gaps'].append(engine + '_candidate_limit')
     stage_end = monotonic() + 48
-    for index in range(0, min(len(links), CANDIDATES_PER_ENGINE), CANDIDATE_BATCH):
+    for index in range(0, min(len(pending), CANDIDATES_PER_ENGINE), CANDIDATE_BATCH):
         if monotonic() >= stage_end:
             state['gaps'].append(engine + '_candidate_budget')
             break
-        batch = links[index:index + CANDIDATE_BATCH]
+        batch = pending[index:min(index + CANDIDATE_BATCH, CANDIDATES_PER_ENGINE)]
         _check_pages(asset, previews, [link['url'] for link in batch], state, read,
-                     {link['url']: [link['thumbnail']] for link in batch if link.get('thumbnail')},
+                     {link['url']: [link[field] for field in ('original_image', 'thumbnail') if link.get(field)]
+                      for link in batch},
                      deadline=stage_end)
         if _confirmed(state['materials']):
             break
     state['labels'].extend(link['title'] for link in links[:8] if link.get('title'))
     state['labels'].extend(link['description'] for link in links[:4] if link.get('description'))
-    known = {source_key(page['url']) for page in state['pages'] if page['status'] in {'checked', 'matched'}}
-    indexed = {}
-    for row in result.matches:
-        if (media := row.get('original_image')) and (source := _indexed_source(media)):
-            key = source_key(source)
-            if key not in known:
-                indexed.setdefault(key, source)
-    if indexed and not _confirmed(state['materials']):
-        urls = list(indexed.values())[:CANDIDATE_BATCH]
-        state['candidates'].extend({'provider': NAMES[engine], 'url': url, 'title': 'Адрес из индекса изображений'}
-                                   for url in urls)
-        _check_pages(asset, previews, urls, state, read, deadline=monotonic() + 10)
     pages = state['pages'][before_pages:]
     matched = [link for url, link in state['web_matches'].items() if url not in before_urls
                and link.get('match_kind') in CONFIRMED_MATCHES]
@@ -284,13 +285,13 @@ def _text_search(client, deadline, asset, previews, term, state):
             match = (0, 'bytes', 'Совпадение SHA-1 извлечённого изображения')
         else:
             match = None
-            preview = web_images._image(previews[asset['sha256']]) if asset['sha256'] in previews else {}
+            sample = web_images.source_visual(asset, previews)
             for url in commons.media_urls(info):
                 if monotonic() >= deadline:
                     break
                 try:
                     picture = web_images._image(_read(client, url, None, deadline, web_images.MAX_DOWNLOAD))
-                    match = web_images._match(asset, picture, preview.get('sample'), preview.get('visual'))
+                    match = web_images._match(asset, picture, *sample)
                 except NETWORK_ERRORS:
                     state['gaps'].append('commons_media_unavailable')
                     continue
@@ -319,7 +320,7 @@ def _outcome(asset, state, intended_use, preview, status):
         'web_matches': list(state['web_matches'].values()), 'reverse_attempts': attempts,
         'diagnostics': {key: state[key] for key in (
             'pages', 'candidates', 'metadata', 'commons', 'text', 'queries', 'gaps', 'cache', 'seconds', 'resolution',
-            'blocking_gaps', 'catalogs', 'watermark', 'commons_detail',
+            'blocking_gaps', 'catalogs', 'watermark', 'commons_detail', 'image_input',
         )} | {key: asset.get(key) for key in ('sha256', 'sha1', 'phash', 'width', 'height', 'format')},
     }
     choice = {'keep': 'Можно использовать', 'credit': 'Нужна подпись', 'restricted': 'Заменить',
@@ -341,21 +342,21 @@ def _state():
             'attempts': [], 'engines': [], 'metadata': {'status': 'not_started'},
             'commons': 'not_started', 'text': 'not_started', 'queries': [], 'gaps': [],
             'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started',
-            'blocking_gaps': [], 'catalogs': [], 'watermark': [], 'commons_detail': {}}
+            'blocking_gaps': [], 'catalogs': [], 'watermark': [], 'commons_detail': {}, 'image_input': {}}
 
 
 def _search_variant(asset, originals, previews):
     sha = asset['sha256']
     data = originals.get(sha)
     if not data:
-        return previews.get(sha)
+        return asset.get('_comparison_bytes') or previews.get(sha)
     if len(data) <= 4_000_000 and asset.get('format') in {'JPEG', 'PNG', 'WEBP'}:
         return data
     try:
         from .extraction import jpeg_preview
 
         with Image.open(BytesIO(data), formats=('JPEG', 'PNG', 'WEBP')) as image:
-            return jpeg_preview(image, 1280)
+            return jpeg_preview(normalized(image), 1280, quality=88)
     except NETWORK_ERRORS:
         return previews.get(sha)
 
@@ -455,8 +456,7 @@ def _blocking_gaps(state):
     return blocked
 
 
-def _verify_source(asset, intended_use, photos, url, read):
-    state = _state()
+def _verify_source(asset, intended_use, photos, url, read, state):
     started = monotonic()
     checks = _check_pages(asset, photos, [url], state, read, target_only=True)
     page = next(iter(checks['pages']), {})
@@ -497,9 +497,18 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
             _outcome(asset, _state(), intended_use, photos.get(asset['sha256']), 'disabled') for asset in assets
         ]}
 
+    originals = original_images.data if original_images is not None else {}
+    copies = original_images.copies if original_images is not None else {}
+    for asset in assets:
+        sha = asset['sha256']
+        original = originals.get(sha)
+        copy = copies.get(sha)
+        asset['_comparison_bytes'] = original or copy
+        states[sha]['image_input'] = {'comparison': 'original' if original else 'verification_copy' if copy
+                                     else 'report_only' if sha in photos else 'missing'}
     read = AuditWeb()
     if image_reference and image_id:
-        return _verify_source(assets[0], intended_use, photos, image_reference, read)
+        return _verify_source(assets[0], intended_use, photos, image_reference, read, states[assets[0]['sha256']])
     urls = [*extraction.get('links', []), *(reference[1] if reference else [])]
     linked, findings = web_images.compare_links(assets, urls, photos, read=read)
     if reference:
@@ -521,7 +530,6 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
             state['resolution'] = 'provided_source'
 
     executable = _exiftool_executable()
-    originals = original_images.data if original_images is not None else {}
     with httpx.Client(headers=HTTP_HEADERS, follow_redirects=False) as client, ThreadPoolExecutor(max_workers=3) as pool:
         def deterministic(asset):
             sha = asset['sha256']
@@ -555,6 +563,10 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 if previews is not None:
                     variant = _search_variant(asset, originals, previews)
                     if variant:
+                        state['image_input']['search'] = ('original' if variant is originals.get(sha)
+                                                          else 'report_fallback' if variant is photos.get(sha)
+                                                          else 'search_copy')
+                        state['image_input']['search_bytes'] = len(variant)
                         _reverse(asset, variant, photos, state, read, 'yandex')
                         if _confirmed(state['materials']):
                             state['resolution'] = 'yandex'

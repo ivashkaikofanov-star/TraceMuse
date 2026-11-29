@@ -49,3 +49,15 @@ def test_visual_similarity_alone_does_not_match_a_different_photo():
              'width': other['size'][0], 'height': other['size'][1]}
     match = web_images._match(asset, original, other['sample'], other['visual'])
     assert not match or match[1] == 'similar'
+
+
+def test_report_thumbnail_is_not_used_for_geometric_verification():
+    report = BytesIO()
+    Image.new('RGB', (640, 400), 'red').save(report, 'JPEG')
+    original = BytesIO()
+    Image.new('RGB', (1000, 660), 'blue').save(original, 'PNG')
+    sample, geometry = web_images.source_visual({'sha256': 'image'}, {'image': report.getvalue()})
+    assert sample.getpixel((10, 10))[0] > 250 and geometry is None
+    asset = {'sha256': 'image', '_comparison_bytes': original.getvalue()}
+    sample, geometry = web_images.source_visual(asset, {'image': report.getvalue()})
+    assert sample.getpixel((10, 10))[2] > 250 and geometry is not None

@@ -380,3 +380,20 @@ def test_submitted_photo_and_document_are_not_a_verified_licence(isolated_data):
         card, = response.json()['result']['image_review']['cards']
         assert card['source_evidence'] is True
         assert 'license' not in card
+
+
+def test_manual_search_download_uses_the_saved_image_even_for_an_offline_audit(isolated_data):
+    picture = BytesIO()
+    Image.new('RGB', (1050, 720), 'blue').save(picture, 'PNG')
+    with client() as session:
+        upload = session.post('/api/audits', files={'files': ('photo.png', picture.getvalue())})
+        assert upload.status_code == 201
+        audit_id = upload.json()['items'][0]['id']
+        url = f'/api/audits/{audit_id}/images/I1/search-image'
+        response = session.get(url)
+        assert response.status_code == 200
+        assert response.headers['content-type'] == 'image/jpeg'
+        assert response.headers['cache-control'] == 'no-store'
+        with Image.open(BytesIO(response.content)) as image:
+            assert image.size == (1050, 720)
+        assert session.get(url.replace('/I1/', '/I2/')).status_code == 404

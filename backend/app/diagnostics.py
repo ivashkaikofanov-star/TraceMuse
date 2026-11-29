@@ -146,7 +146,8 @@ def _audit_summary(audit):
             'matches': [{'host': host(link.get('url')), 'match': link.get('match_kind'),
                          'terms_failed': bool(link.get('terms_failed'))} for link in item.get('web_matches', [])],
             'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message', 'returned', 'usable', 'details',
-                                                       'pages_checked', 'media_checked', 'verified_matches', 'licence_confirmed')}
+                                                       'pages_checked', 'media_checked', 'verified_matches',
+                                                       'licence_confirmed', 'indexed_sources')}
                         for row in item.get('reverse_attempts', [])],
             'pages': [{'host': host(page.get('url')), 'status': page.get('status'), 'reason': page.get('reason'),
                        'media_checked': page.get('media_checked'), 'transport': page.get('transport')}
@@ -154,6 +155,7 @@ def _audit_summary(audit):
             'candidates': len(data.get('candidates', [])), 'commons': data.get('commons'),
             'commons_detail': data.get('commons_detail'),
             'image': {key: data.get(key) for key in ('sha1', 'sha256', 'format', 'width', 'height')},
+            'image_input': data.get('image_input'),
             'source_check': (item.get('source_check') or {}).get('status'),
             'text': data.get('text'), 'gaps': data.get('gaps'), 'resolution': data.get('resolution'),
             'metadata': (data.get('metadata') or {}).get('status'),

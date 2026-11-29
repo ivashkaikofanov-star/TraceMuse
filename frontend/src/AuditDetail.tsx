@@ -158,7 +158,7 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
   return <>
     {back}
     <PageTitle title={audit.filename.replace(/\.[^.]+$/, '') || audit.filename} description={`Проверка №${audit.id} · ${formatDate(audit.created_at)} · ${statusLabel(audit.status)}`} actions={downloadButtons} />
-    {result?.image_review && <ImageReviewSection review={result.image_review}
+    {result?.image_review && <ImageReviewSection review={result.image_review} auditId={id}
       canRetry={Boolean(result.options?.online_search)}
       check={async (imageId, input) => {
         const operation = typeof input === 'string' ? 'source' : input ? 'source-evidence' : 'retry'

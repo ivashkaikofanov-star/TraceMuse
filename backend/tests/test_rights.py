@@ -315,3 +315,21 @@ def test_planner_sends_several_distinct_safe_queries(monkeypatch):
     ]})
     plan = deepseek.plan_image_searches([{'id': 'I1'}, {'id': 'I2'}], 'commercial')
     assert plan['queries'] == {'I1': {'source': 'Alpine valley 12345', 'terms': ['Alpine valley 12345', 'John Doe mountains']}}
+
+
+def test_numeric_commons_path_is_checked_before_general_search_results(monkeypatch):
+    media = ('https://upload.wikimedia.org/wikipedia/commons/thumb/7/7a/Desk_Light.jpg/'
+             '250px-Desk_Light.jpg')
+    match = {'title': 'Category', 'url': 'https://commons.wikimedia.org/wiki/Category:Lamps',
+             'thumbnail': media, 'original_image': media}
+    other = {'title': 'A related page', 'url': 'https://example.org/photo/1', 'thumbnail': ''}
+    monkeypatch.setattr(rights, 'search_previews', lambda *_args, **_kwargs: {
+        SHA256: SearchResult('found', [other, match], [{'provider': 'yandex', 'status': 'found'}], 'yandex'),
+    })
+    checked = []
+    monkeypatch.setattr(rights, '_check_pages', lambda _asset, _previews, urls, *_args, **_kwargs: checked.extend(urls))
+    state = rights._state()
+    rights._reverse({'sha256': SHA256}, b'image', {}, state, rights.AuditWeb(), 'yandex')
+    assert checked == ['https://commons.wikimedia.org/wiki/File:Desk_Light.jpg', other['url']]
+    assert state['attempts'][0]['indexed_sources'] == 1
+    assert not state['materials']

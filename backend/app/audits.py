@@ -4,10 +4,13 @@ import shutil
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from io import BytesIO
 from pathlib import Path
 from time import time
 from typing import BinaryIO
 from uuid import UUID, uuid4
+
+from PIL import Image
 
 from .config import settings
 from .build_info import runtime_build
@@ -18,8 +21,9 @@ from .reverse_search import source_url
 from .photo_license import CONFIRMED_MATCHES
 from .web_images import READ_ERRORS, _image, _match
 from .evidence import check_legal, search_sources
-from .extraction import ExtractionError, OriginalImages, extract
+from .extraction import ExtractionError, OriginalImages, SAFE_IMAGE_DECODERS, extract, jpeg_preview
 from .image_report import public_image_review
+from .visual_match import normalized
 
 CHUNK_SIZE = 128 * 1024
 MAX_FILES = 10
@@ -328,6 +332,24 @@ def _image_from_audit(audit_id, image_id):
     if previous is None:
         raise KeyError(image_id)
     return result, review, previous
+
+
+def manual_search_image(audit_id, image_id):
+    _, _, previous = _image_from_audit(audit_id, image_id)
+    extracted, previews, originals = _original_images(audit_id)
+    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+    digest = asset['sha256']
+    if data := originals.data.get(digest):
+        try:
+            with Image.open(BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
+                return jpeg_preview(normalized(image), 1440, quality=90)
+        except READ_ERRORS:
+            pass
+    if data := originals.copies.get(digest) or previews.get(digest):
+        return data
+    raise AuditUnavailable('Изображение недоступно для скачивания.')
 
 
 def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url: str | None = None) -> dict:
