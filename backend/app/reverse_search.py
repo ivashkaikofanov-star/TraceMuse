@@ -37,7 +37,8 @@ _RATE_LIMIT = {}
 _RATE_LOCK = Lock()
 LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com')
 IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'vk.com', 'mavink.com', 'sprashivalka.com', 'pinimg.com',
-                 'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru', 'lens.google.com', 'images.google.com', 'www.google.com')
+                 'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru', 'ai.google', 'lens.google.com',
+                 'images.google.com', 'www.google.com')
 
 
 class SearchError(ValueError):
@@ -206,14 +207,20 @@ def _lens(image_path):
         raise SearchError('certificate_error', 'Chromium не смог проверить сертификат Google Lens.')
     if status == 'missing_dependency':
         raise SearchError('not_configured', 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.')
+    if status == 'no_usable_results':
+        raise SearchError(status, 'Google Lens вернул только служебные ссылки. Страницы с изображением не найдены.')
     if status in {'captcha', 'rate_limited', 'unavailable', 'not_configured'}:
         messages = {'captcha': 'Google Lens запросил капчу.',
                     'rate_limited': 'Google Lens ограничил частоту запросов.',
                     'unavailable': 'Google Lens не вернул доступную выдачу.',
                     'not_configured': 'Для Google Lens требуется установить Chromium.'}
         raise SearchError(status, messages[status])
-    return _unique([_match(row.get('title'), row.get('url'), row.get('thumbnail'))
-                    for row in payload['matches'][:MAX_RESULTS] if isinstance(row, dict)])
+    matches = _unique([_match(row.get('title'), url, row.get('thumbnail'))
+                       for row in payload['matches'][:MAX_RESULTS] if isinstance(row, dict)
+                       and (url := source_url(row.get('url'), reverse=True))])
+    if status == 'found' and not matches:
+        raise SearchError('no_usable_results', 'В выдаче Google Lens не осталось пригодных для проверки страниц.')
+    return matches
 
 
 def _bright_candidates(data):

@@ -7,6 +7,7 @@ from pydantic import SecretStr
 
 from app import reverse_search
 from app.config import settings
+from lens_worker import _is_publisher_link, _wait_for_publisher_matches
 
 
 MATCH = {'title': 'Landscape', 'url': 'https://example.org/landscape.jpg', 'thumbnail': 'https://example.org/thumb.jpg'}
@@ -92,6 +93,44 @@ def test_lens_worker_returns_standard_match_rows(monkeypatch, tmp_path):
     monkeypatch.setattr(reverse_search, '_lens_python', lambda: interpreter)
     monkeypatch.setattr(reverse_search.subprocess, 'run', worker)
     assert reverse_search._lens(photo) == [MATCH]
+
+
+@pytest.mark.parametrize('worker_status', ('found', 'no_usable_results'))
+def test_lens_does_not_count_google_service_links(monkeypatch, tmp_path, worker_status):
+    interpreter = tmp_path / 'python'
+    interpreter.touch()
+    service_link = {'title': 'Google AI', 'url': 'https://ai.google/responsibility/'}
+
+    def worker(command, **_):
+        output = json.dumps({'status': worker_status, 'matches': [service_link] if worker_status == 'found' else []})
+        return reverse_search.subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(reverse_search, '_lens_python', lambda: interpreter)
+    monkeypatch.setattr(reverse_search.subprocess, 'run', worker)
+    result = reverse_search._attempt('lens', reverse_search._lens, tmp_path / 'preview.jpg')
+    assert result.matches == []
+    assert result.attempts[0]['status'] == 'no_usable_results'
+    assert reverse_search.license_links([service_link, MATCH]) == [MATCH]
+
+
+def test_lens_waits_for_publisher_after_service_link():
+    pages = iter([['https://ai.google/responsibility/'], ['https://example.org/photo']])
+
+    class Page:
+        waits = []
+
+        def content(self):
+            return next(pages)
+
+        def wait_for_timeout(self, delay):
+            self.waits.append(delay)
+
+    page = Page()
+    matches, _ = _wait_for_publisher_matches(
+        page, 1000, 100, lambda links: ([url for url in links if _is_publisher_link(url)], None)
+    )
+    assert matches == ['https://example.org/photo']
+    assert page.waits == [100]
 
 
 def test_bright_data_reuses_session_for_local_upload_and_result(monkeypatch, tmp_path):
