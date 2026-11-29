@@ -3,12 +3,15 @@ from io import BytesIO
 from zipfile import ZipFile
 
 import httpx
+import pytest
 from PIL import Image
 from pydantic import SecretStr
 
 from app import deepseek, rights
 from app.config import settings
 from app.extraction import extract
+from app.image_report import image_cards
+from app.reverse_search import SearchResult
 
 SHA1 = 'a' * 40
 SHA256 = 'b' * 64
@@ -40,45 +43,32 @@ def test_exact_source_produces_copy_ready_credit_on_each_slide(monkeypatch):
         assert fragment in item['credit']
 
 
-def test_model_selects_only_from_commercially_eligible_replacements(monkeypatch):
-    restricted = image_info('Restricted cat.jpg', license_path='by-nc', declared='CC BY-NC 4.0')
-    allowed = [image_info(f'Ginger domestic cat {index}.jpg', str(index) * 40) for index in (2, 3)]
 
+def test_restricted_original_has_no_replacement_search(monkeypatch):
     def query(_client, _deadline, params):
-        if 'aisha1' in params:
-            return {'allimages': [restricted]}
-        assert params['gsrsearch'] == 'ginger domestic cat'
-        return {'pages': {str(n): {'title': data['canonicaltitle'], 'imageinfo': [data]}
-                          for n, data in enumerate([restricted, *allowed])}}
-
-    def rank(items):
-        assert [x['id'] for x in items[0]['candidates']] == [0, 1]
-        return {'I1:with_credit': 1}
+        assert 'aisha1' in params
+        return {'allimages': [image_info('Restricted cat.jpg', license_path='by-nc', declared='CC BY-NC 4.0')]}
 
     monkeypatch.setattr(rights, '_query', query)
-    monkeypatch.setattr(rights, '_candidate_photo', lambda *_: ('preview', 16))
-    monkeypatch.setattr(rights, 'plan_image_searches', lambda *_: {
-        'status': 'ok', 'queries': {'I1': {'replacement': 'ginger domestic cat'}},
-    })
-    monkeypatch.setattr(rights, 'rank_image_replacements', rank)
-    review = rights.review_images(extraction(), 'commercial', True, True)
-    item, = review['items']
-    assert item['status'] == 'replace' and review['model_ranked'] == 1
-    assert item['replacement']['title'] == 'Ginger domestic cat 3.jpg'
-    assert item['replacement']['license']['name'] == 'CC BY 4.0'
+    monkeypatch.setattr(rights, 'plan_image_searches', lambda *_: pytest.fail('license already verified'))
+    item, = rights.review_images(extraction(), 'commercial', True, True)['items']
     assert item['rights']['action'] == 'restricted'
-    assert 'Подпись не поможет' in item['reason']
+    assert not {'replacement', 'replacements'} & item.keys()
 
 
-def test_reverse_search_hit_never_supplies_a_license(monkeypatch):
-    monkeypatch.setattr(rights, '_reverse_matches', lambda _: ('complete', {
-        SHA256: {'links': [{'title': 'Published copy', 'url': 'https://example.org/page', 'match': 'Yandex match'}]},
-    }))
+
+def test_all_reverse_engines_failed(monkeypatch):
+    def reverse(copies, *, provider):
+        result = SearchResult('unavailable', [], [{'provider': provider, 'status': 'unavailable'}], provider)
+        return {sha: result for sha in copies}
+
+    monkeypatch.setattr(rights, 'search_previews', reverse)
     monkeypatch.setattr(rights, '_query', lambda *_: {})
     item, = rights.review_images(extraction(), 'commercial', True, False, {SHA256: b'preview'})['items']
-    assert item['status'] == 'review'
+    assert item['search_status'] == 'failed'
     assert item['source'] is None and 'credit' not in item
-    assert item['web_matches'][0]['url'] == 'https://example.org/page'
+    assert image_cards({'items': [item]})[0]['status'] == 'failed'
+
 
 
 def test_local_review_does_not_make_external_requests(monkeypatch):
@@ -86,36 +76,45 @@ def test_local_review_does_not_make_external_requests(monkeypatch):
         raise AssertionError('request while offline')
 
     monkeypatch.setattr(rights, 'plan_image_searches', fail)
-    monkeypatch.setattr(rights, '_reverse_matches', fail)
+    monkeypatch.setattr(rights, 'search_previews', fail)
     monkeypatch.setattr(rights, '_query', fail)
-    assert rights.review_images(extraction(), 'unspecified', False, True)['status'] == 'local_only'
+    result = rights.review_images(extraction(), 'unspecified', False, True)
+    assert result['status'] == 'local_only'
+    assert result['items'][0]['search_status'] == 'disabled'
 
 
-def test_reverse_search_processes_all_extracted_images(monkeypatch):
+
+def test_reverse_and_commons_process_all_unique_images(monkeypatch):
     assets = extraction()
-    assets['images'] = [assets['images'][0] | {'sha256': f'{i:064x}'} for i in range(13)]
+    assets['images'] = [assets['images'][0] | {'sha256': f'{i:064x}', 'sha1': f'{i:040x}'} for i in range(13)]
     previews = {image['sha256']: b'sample' for image in assets['images']}
+    searched, hashes = set(), set()
 
-    def reverse(copies):
-        assert copies == previews
-        return 'complete', {sha: {'search': 'no_results'} for sha in copies}
+    def reverse(copies, *, provider):
+        searched.update((sha, provider) for sha in copies)
+        return {sha: SearchResult('no_results', [], [], provider) for sha in copies}
 
-    monkeypatch.setattr(rights, '_reverse_matches', reverse)
-    monkeypatch.setattr(rights, '_query', lambda *_: {})
+    def query(_client, _deadline, params):
+        hashes.add(params['aisha1'])
+        return {}
+
+    monkeypatch.setattr(rights, 'search_previews', reverse)
+    monkeypatch.setattr(rights, '_query', query)
     review = rights.review_images(assets, 'commercial', True, False, previews)
-    assert review['checked'] == review['reverse_checked'] == 13
+    assert review['checked'] == len(hashes) == 13
+    assert searched == {(sha, provider) for sha in previews for provider in ('yandex', 'lens')}
 
 
-def test_model_cannot_supply_links_or_invent_a_candidate(monkeypatch):
-    monkeypatch.setattr(deepseek, '_key', lambda _: 'fake')
-    monkeypatch.setattr(deepseek, '_search_json', lambda *_: [
+
+def test_model_cannot_supply_links_or_replacement_queries(monkeypatch):
+    monkeypatch.setattr(deepseek, '_key', lambda *_args, **_kwargs: 'fake')
+    monkeypatch.setattr(deepseek, '_generation', lambda *_: {'queries': [
         {'id': 'I1', 'source': 'https://example.org', 'replacement': 'ginger cat'},
+        {'id': 'I2', 'source': 'Mountain evening lake'},
         {'id': 'unknown', 'source': 'copy'},
-    ])
+    ]})
     plan = deepseek.plan_image_searches([{'id': 'I1'}, {'id': 'I2'}], 'commercial')
-    assert plan['queries'] == {'I1': {'replacement': 'ginger cat'}}
-    monkeypatch.setattr(deepseek, '_search_json', lambda *_: [{'id': 'I1', 'candidate': 99}])
-    assert deepseek.rank_image_replacements([{'id': 'I1', 'candidates': [{'id': 0}]}]) == {}
+    assert plan['queries'] == {'I2': {'source': 'Mountain evening lake'}}
 
 
 def test_slide_relationship_locations_and_ephemeral_previews(tmp_path):
@@ -155,88 +154,10 @@ def _cc0_info(title, sha1):
     return info
 
 
-def test_credit_and_no_credit_replacement_are_independent(monkeypatch):
-    original = image_info('Ginger domestic cat original.jpg')
-    free = _cc0_info('Ginger domestic cat alternative.jpg', 'c' * 40)
-    with_credit = image_info('Ginger domestic cat close.jpg', 'd' * 40)
-
-    def query(_client, _deadline, params):
-        if 'aisha1' in params:
-            return {'allimages': [original]}
-        return {'pages': {str(n): {'title': data['canonicaltitle'], 'imageinfo': [data]}
-                          for n, data in enumerate([with_credit, free, original])}}
-
-    monkeypatch.setattr(rights, '_query', query)
-    monkeypatch.setattr(rights, '_candidate_photo', lambda *_: (_photo('blue'), 15))
-    item, = rights.review_images(extraction(), 'commercial', True, False)['items']
-    assert item['rights']['category'] == 'cc_by' and item['rights']['action'] == 'credit'
-    assert item['credit'] and 'может предъявить требования' in item['rights']['warning']
-    replacement, = item['replacements']
-    assert replacement['kind'] == 'no_credit'
-    assert 'credit' not in replacement
-    assert replacement['preview'] and replacement['license']['kind'] == 'cc0'
 
 
-def test_unknown_original_keeps_second_replacement_only_if_visually_closer(monkeypatch):
-    data = extraction()
-    data['images'][0]['name'] = 'ginger domestic cat.jpg'
-    free = _cc0_info('Ginger domestic cat alternative.jpg', 'c' * 40)
-    closer = image_info('Ginger domestic cat closer.jpg', 'd' * 40)
-
-    def query(_client, _deadline, params):
-        if 'aisha1' in params:
-            return {'allimages': []}
-        return {'pages': {str(n): {'title': image['canonicaltitle'], 'imageinfo': [image]}
-                          for n, image in enumerate([free, closer])}}
-
-    monkeypatch.setattr(rights, '_query', query)
-    monkeypatch.setattr(rights, 'search_replacements', lambda *_: [])
-    monkeypatch.setattr(rights, '_candidate_photo', lambda _c, _d, _a, image: (
-        (_photo('green'), 28) if image['sha1'] == 'c' * 40 else (_photo('blue'), 13)
-    ))
-    item, = rights.review_images(data, 'commercial', True, False)['items']
-    assert item['rights']['category'] == 'unknown'
-    assert 'не установлено' in item['rights']['detail']
-    assert [candidate['kind'] for candidate in item['replacements']] == ['no_credit', 'with_credit']
-    assert 'credit' not in item['replacements'][0]
-    assert 'Example Author' in item['replacements'][1]['credit']
-    monkeypatch.setattr(rights, '_candidate_photo', lambda *_: (_photo(), 22))
-    item, = rights.review_images(data, 'commercial', True, False)['items']
-    assert [candidate['kind'] for candidate in item['replacements']] == ['no_credit']
 
 
-def test_pdf_embeds_original_and_both_replacement_photos(monkeypatch):
-    import base64
-    from pypdf import PdfReader
-    from app.report import render_pdf
-
-    data = extraction()
-    data['images'][0]['name'] = 'ginger domestic cat.jpg'
-    free = _cc0_info('Ginger domestic cat alternative.jpg', 'c' * 40)
-    closer = image_info('Ginger domestic cat closer.jpg', 'd' * 40)
-
-    def query(_client, _deadline, params):
-        if 'aisha1' in params:
-            return {}
-        return {'pages': {str(n): {'title': image['canonicaltitle'], 'imageinfo': [image]}
-                          for n, image in enumerate([free, closer])}}
-
-    monkeypatch.setattr(rights, '_query', query)
-    monkeypatch.setattr(rights, 'search_replacements', lambda *_: [])
-    monkeypatch.setattr(rights, '_candidate_photo', lambda _c, _d, _a, image: (
-        (_photo('green'), 28) if image['sha1'] == 'c' * 40 else (_photo('blue'), 13)
-    ))
-    review = rights.review_images(data, 'commercial', True, False,
-                                  report_previews={SHA256: base64.b64decode(_photo('red'))})
-    report = PdfReader(BytesIO(render_pdf({'filename': 'Пример.pptx', 'result': {
-        'image_review': review, 'extraction': data,
-    }})))
-    text = ' '.join(' '.join(page.extract_text().split()) for page in report.pages)
-    assert sum(len(page.images) for page in report.pages) == 3
-    assert 'Тип лицензии · Не установлено' in text
-    assert 'Действие · Заменить' in text
-    assert 'Замена без подписи' in text and 'Более похожая замена с подписью' in text
-    assert 'SHA-256' not in text
 
 
 def test_sharealike_and_cc0_explain_terms_for_original(monkeypatch):
@@ -253,7 +174,7 @@ def test_sharealike_and_cc0_explain_terms_for_original(monkeypatch):
     monkeypatch.setattr(rights, '_query', lambda *_: {'allimages': [free]})
     item, = rights.review_images(extraction(), 'commercial', True, False)['items']
     assert item['rights']['action'] == 'keep' and item['rights']['category'] == 'cc0'
-    assert 'credit' not in item and not item['replacements']
+    assert 'credit' not in item and 'replacements' not in item
 
 
 def test_pixabay_stock_terms_and_daily_cache(monkeypatch, tmp_path):
@@ -285,3 +206,19 @@ def test_pixabay_stock_terms_and_daily_cache(monkeypatch, tmp_path):
     assert rights_record['action'] == 'keep' and rights_record['category'] == 'stock'
     assert 'перепродажу' in rights_record['warning']
     assert 'private-test-key' not in str(one)
+
+
+def test_conflicting_license_and_missing_author_differ(monkeypatch):
+    by = image_info('First.jpg')
+    nc = image_info('Second.jpg', license_path='by-nc', declared='CC BY-NC 4.0')
+    monkeypatch.setattr(rights, '_query', lambda *_: {'allimages': [by, nc]})
+    item, = rights.review_images(extraction(), 'commercial', True, False)['items']
+    assert item['source'] is None
+    assert image_cards({'items': [item]})[0]['status'] == 'not_found'
+
+    del by['extmetadata']['Artist']
+    monkeypatch.setattr(rights, '_query', lambda *_: {'allimages': [by]})
+    item, = rights.review_images(extraction(), 'commercial', True, False)['items']
+    card, = image_cards({'items': [item]})
+    assert card['status'] == 'restricted' and 'credit' not in card
+    assert card['source_name'] == 'Wikimedia Commons'

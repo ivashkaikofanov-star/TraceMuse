@@ -11,8 +11,10 @@ from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
+from time import monotonic
 from tempfile import TemporaryDirectory
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 from uuid import uuid4
 
 import httpx
@@ -23,7 +25,7 @@ from PicImageSearch.exceptions import ParsingError
 from .config import BACKEND_DIR, settings
 from .evidence import _plain, _read
 from .license_evidence import host_matches
-from .public_web import public_url
+from .public_web import public_url, retry_after
 
 YANDEX_HOSTS = {'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru'}
 LENS_HOSTS = {'lens.google.com', 'www.google.com', 'google.com'}
@@ -31,15 +33,18 @@ NAMES = {'yandex': 'Яндекс', 'lens': 'Google Lens', 'bright_data': 'Bright
 LENS_DIR = BACKEND_DIR / '.venv-lens'
 LENS_WORKER = BACKEND_DIR / 'lens_worker.py'
 MAX_RESULTS = 40
+_RATE_LIMIT = {}
+_RATE_LOCK = Lock()
 LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com')
-IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'mavink.com', 'sprashivalka.com', 'pinimg.com',
-                 'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru')
+IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'vk.com', 'mavink.com', 'sprashivalka.com', 'pinimg.com',
+                 'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru', 'lens.google.com', 'images.google.com', 'www.google.com')
 
 
 class SearchError(ValueError):
-    def __init__(self, status: str, message: str):
+    def __init__(self, status: str, message: str, wait: float = 0):
         super().__init__(message)
         self.status = status
+        self.wait = wait
 
 
 @dataclass
@@ -67,58 +72,66 @@ def _unique(matches):
     unique = {}
     for row in matches:
         if row:
-            unique.setdefault(row['url'], row)
+            unique.setdefault(source_key(row['url']), row)
     return list(unique.values())[:MAX_RESULTS]
 
 
+def source_url(value, *, reverse=False):
+    if not (url := _url(value)):
+        return None
+    parsed = urlsplit(url)
+    host, path = parsed.hostname, unquote(parsed.path)
+    if (any(host_matches(host, domain) for domain in IGNORED_SITES)
+            or re.search(r'(?:^|\.)pinterest\.[a-z]+(?:\.[a-z]{2})?$', host, re.I)
+            or re.search(r'(?:^|\.)(?:sso|passport|accounts|login|auth)\.', host)
+            or re.search(r'/(?:login|signin|sign-in|oauth|authorize|showcaptcha)(?:/|$)', path, re.I)):
+        return None
+    if reverse and (path == '/' or re.search(
+        r'/(?:tags?|categor(?:y|ies)|search|discover|gallery|galleries)(?:/|$)', path, re.I
+    )):
+        return None
+    if reverse and host_matches(host, 'unsplash.com') and path.startswith(('/collections/', '/topics/')):
+        return None
+    if reverse and host_matches(host, 'freepik.com') and not re.search(
+        r'/[^/]+_\d+\.htm/?$', path
+    ) and not host.startswith('img.'):
+        return None
+    if reverse and host == 'commons.wikimedia.org' and not path.startswith('/wiki/File:'):
+        return None
+    query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
+             if not key.lower().startswith('utm_') and key.lower() not in {'fbclid', 'gclid', 'yclid'}]
+    return urlunsplit(parsed._replace(query=urlencode(query), fragment=''))
+
+
+def source_key(url):
+    parsed = urlsplit(url)
+    host, path = parsed.hostname.removeprefix('www.'), unquote(parsed.path.rstrip('/'))
+    if any(host_matches(host, domain) for domain in ('freepik.com', 'magnific.com')) and not host.startswith('img.'):
+        if card := re.search(r'/(free|premium)-(photo|vector|psd)/[^/]+_(\d+)\.htm$', path):
+            return 'freepik/magnific', card[1], card[2], card[3]
+    if host == 'pexels.com' and (card := re.fullmatch(r'/(?:[a-z-]+/)?photo/[^/]*?(\d+)', path)):
+        return host, 'photo', card[1]
+    if host == 'backiee.com' and (card := re.fullmatch(r'/wallpaper/[^/]+/(\d+)', path)):
+        return host, 'wallpaper', card[1]
+    return host, parsed.path.rstrip('/'), tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+
+
 def license_links(matches):
-    """Drop proxy and repost URLs, then prioritize original stock cards."""
+    """Rank material cards and keep useful leads from independent domains."""
     ranked = []
     for row in matches:
-        if not (url := _url(row.get('url'))):
+        if not (url := source_url(row.get('url'), reverse=True)):
             continue
         parsed = urlsplit(url)
-        host = parsed.hostname
-        if (any(host_matches(host, domain) for domain in IGNORED_SITES)
-                or re.search(r'(?:^|\.)pinterest\.[a-z]+(?:\.[a-z]{2})?$', host, re.I)):
-            continue
-        priority = next((i for i, domain in enumerate(LICENSE_SITES) if host_matches(host, domain)), len(LICENSE_SITES))
-        if priority < len(LICENSE_SITES) and (parsed.path == '/' or re.search(r'/(?:search|discover)(?:/|$)', parsed.path)):
-            continue
-        card = bool(re.search(r'/(?:wiki/File:|photos?/[^/?]+|(?:free|premium)-(?:photo|vector|psd)/[^/?]+|illustrations/[^/?]+)',
-                              parsed.path, re.I))
-        ranked.append((priority, not card, row | {'url': url}))
-    trusted = [item for item in ranked if item[0] < len(LICENSE_SITES)]
-    if trusted:
-        trusted.sort(key=lambda item: item[:2])
-        return _unique([row for _, _, row in trusted])
-    return _unique([row for _, _, row in ranked])[:3]
-
-
-def search_replacements(client, deadline, term):
-    """Search Yandex Images for photo-card leads. Licensing is checked on each card."""
-    data = _read(client, 'https://yandex.ru/images/search', {'text': term + ' site:pexels.com'}, deadline, 2_000_000)
-    try:
-        document = html.fromstring(data)
-    except (ValueError, etree.Error):
-        return []
-    matches = []
-    for node in document.xpath('//*[@data-state]')[:8]:
-        try:
-            rows = json.loads(node.get('data-state')).get('initialState', {}).get('serpList', {}).get('items', {}).get('entities', {})
-        except (ValueError, AttributeError, RecursionError):
-            continue
-        if not isinstance(rows, dict):
-            continue
-        for row in list(rows.values())[:16]:
-            if not isinstance(row, dict) or not isinstance(snippet := row.get('snippet'), dict):
-                continue
-            match = _match(snippet.get('title') or row.get('alt'), snippet.get('url'), row.get('image'))
-            if match and host_matches(urlsplit(match['url']).hostname, 'pexels.com'):
-                media = row.get('origUrl')
-                match['image_url'] = _url(unescape(media)) if isinstance(media, str) else None
-                matches.append(match)
-    return _unique(matches)[:6]
+        priority = next((i for i, domain in enumerate(LICENSE_SITES) if host_matches(parsed.hostname, domain)),
+                        len(LICENSE_SITES))
+        card = bool(re.search(
+            r'/(?:wiki/File:|photos?/[^/?]+|wallpaper/[^/?]+|(?:free|premium)-(?:photo|vector|psd)/[^/?]+)',
+            unquote(parsed.path), re.I,
+        ))
+        ranked.append((not card, priority, row | {'url': url}))
+    ranked.sort(key=lambda item: item[:2])
+    return _unique([row for _, _, row in ranked])
 
 
 def _http_status(code):
@@ -143,7 +156,8 @@ async def _yandex_response(response):
     if _captcha(response.url) or _captcha(response.headers.get('location', '')):
         raise SearchError('captcha', 'Яндекс запросил капчу.')
     if response.status_code == 429:
-        _http_status(response.status_code)
+        raise SearchError('rate_limited', 'Сервис ограничил частоту запросов.',
+                          retry_after(response.headers.get('retry-after', '')) or 30)
     if response.is_redirect:
         return
     length = response.headers.get('content-length', '')
@@ -164,7 +178,7 @@ async def _search_yandex(image_path):
             try:
                 result = await Yandex(client=client, base_url='https://yandex.ru').search(file=image_path)
             except ParsingError as exc:
-                if 'Failed to extract search results' in str(exc):
+                if "Failed to extract search results" in str(exc):
                     return []
                 raise SearchError('unavailable', 'Яндекс вернул страницу в неожиданном формате.') from None
     return _unique([_match(row.title, row.url, row.thumbnail) for row in result.raw[:MAX_RESULTS]])
@@ -277,27 +291,36 @@ def _bright_data(image_path):
         return _bright_candidates(response.json())
 
 
+def _attempt(provider, engine, image_path):
+    with _RATE_LOCK:
+        if _RATE_LIMIT.get(provider, 0) > monotonic():
+            return SearchResult('unavailable', [],
+                                [{'provider': provider, 'status': 'rate_limited',
+                                  'message': 'Ждём окончания ограничения сервиса.'}], provider)
+    try:
+        matches = engine(image_path)
+        status = 'found' if matches else 'no_results'
+        return SearchResult(status, matches, [{'provider': provider, 'status': status}], provider)
+    except SearchError as exc:
+        if exc.wait:
+            with _RATE_LOCK:
+                _RATE_LIMIT[provider] = monotonic() + exc.wait
+        attempt = {'status': exc.status, 'message': str(exc)}
+    except (TimeoutError, subprocess.TimeoutExpired, httpx.TimeoutException):
+        attempt = {'status': 'unavailable', 'message': 'Время ожидания истекло.'}
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
+        attempt = {'status': 'unavailable', 'message': 'Сервис не вернул доступную выдачу.'}
+    return SearchResult('unavailable', [], [{'provider': provider, **attempt}], provider)
+
+
 def _lookup(image_path):
-    attempts = []
-    engines = [('yandex', _yandex), ('lens', _lens)]
-    if bright_data_configured():
-        engines.append(('bright_data', _bright_data))
-    for provider, engine in engines:
-        try:
-            matches = engine(image_path)
-        except SearchError as exc:
-            attempts.append({'provider': provider, 'status': exc.status, 'message': str(exc)})
-        except (TimeoutError, subprocess.TimeoutExpired, httpx.TimeoutException):
-            attempts.append({'provider': provider, 'status': 'unavailable', 'message': 'Время ожидания истекло.'})
-        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-            attempts.append({'provider': provider, 'status': 'unavailable', 'message': 'Сервис не вернул доступную выдачу.'})
-        else:
-            status = 'found' if matches else 'no_results'
-            attempts.append({'provider': provider, 'status': status})
-            if matches:
-                return SearchResult(status, matches, attempts, provider)
-    incomplete = any(row['status'] not in {'no_results', 'not_configured'} for row in attempts)
-    return SearchResult('unavailable' if incomplete else 'no_results', [], attempts)
+    primary = _attempt('yandex', _yandex, image_path)
+    if primary.matches:
+        return primary
+    fallback = _attempt('lens', _lens, image_path)
+    return SearchResult(fallback.status if fallback.matches else (
+        'no_results' if primary.status == fallback.status == 'no_results' else 'unavailable'
+    ), fallback.matches, primary.attempts + fallback.attempts, fallback.provider)
 
 
 def search_image(image_path: str | Path) -> list[dict[str, str]]:
@@ -308,11 +331,13 @@ def search_image(image_path: str | Path) -> list[dict[str, str]]:
     return _lookup(path).matches
 
 
-def search_previews(previews: dict[str, bytes]) -> dict[str, SearchResult]:
+def search_previews(previews: dict[str, bytes], *, provider: str | None = None) -> dict[str, SearchResult]:
     with TemporaryDirectory(prefix='tracemuse-reverse-') as directory, ThreadPoolExecutor(max_workers=2) as pool:
         def search(item):
             index, (sha, data) = item
             path = Path(directory) / f'{index}.jpg'
             path.write_bytes(data)
-            return sha, _lookup(path)
+            if provider is None:
+                return sha, _lookup(path)
+            return sha, _attempt(provider, _yandex if provider == 'yandex' else _lens, path)
         return dict(pool.map(search, enumerate(previews.items())))

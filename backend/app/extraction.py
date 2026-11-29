@@ -55,8 +55,21 @@ class ExtractionError(ValueError):
     """The input could not be identified or processed within the limits."""
 
 
+class OriginalImages:
+    """Keep the original encoded bytes within a single audit memory budget."""
+
+    def __init__(self):
+        self.data: dict[str, bytes] = {}
+        self.remaining = 24 * MIB
+
+    def add(self, key: str, data: bytes) -> None:
+        if key not in self.data and len(data) <= self.remaining:
+            self.data[key] = data
+            self.remaining -= len(data)
+
+
 class Result:
-    def __init__(self, kind: str, previews: dict[str, bytes] | None = None):
+    def __init__(self, kind: str, previews: dict[str, bytes] | None = None, original_images: OriginalImages | None = None):
         self.kind = kind
         self.text: list[str] = []
         self.text_length = 0
@@ -66,6 +79,7 @@ class Result:
         self.warnings: list[str] = []
         self.entries: list[dict] | None = None
         self.previews = previews
+        self.original_images = original_images
 
     def warn(self, message: str) -> None:
         if message not in self.warnings and len(self.warnings) < MAX_WARNINGS:
@@ -227,7 +241,7 @@ def _image_record(stream: BinaryIO, name: str, expected: str | None = None,
         if matches := identify_graphics(image, split=True):
             record['logo_references'] = matches
         if previews is not None and len(previews) < MAX_IMAGES and record['sha256'] not in previews:
-            previews[record['sha256']] = jpeg_preview(image, 640 if len(previews) < 6 else 360)
+            previews[record['sha256']] = jpeg_preview(image, 640)
         metadata = {
             label: _short(image.info[field])
             for field, label in [('Title', 'title'), ('Description', 'description')]
@@ -259,6 +273,8 @@ def _add_embedded_image(data: bytes, name: str, result: Result, **context) -> No
         record = {'name': name, 'sha256': hashlib.sha256(data).hexdigest(), 'sha1': hashlib.sha1(data).hexdigest()}
         if PurePosixPath(name).suffix.lower() not in {'.svg', '.wmf', '.emf'}:
             result.warn('У части встроенных изображений доступны только хеши.')
+    if result.original_images is not None:
+        result.original_images.add(record['sha256'], data)
     result.add_image(record | context)
 
 
@@ -749,7 +765,7 @@ def _read_zip(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
             try:
                 data = archive.read(info.filename)
                 entry['sha256'] = hashlib.sha256(data).hexdigest()
-                child = _extract(io.BytesIO(data), info.filename, child_kind, budget, result.previews)
+                child = _extract(io.BytesIO(data), info.filename, child_kind, budget, result.previews, result.original_images)
             except (ExtractionError, zipfile.BadZipFile, RuntimeError, NotImplementedError) as error:
                 entry['status'] = 'skipped'
                 entry['message'] = str(error) if isinstance(error, ExtractionError) else 'Не удалось прочитать элемент архива.'
@@ -771,11 +787,11 @@ def _read_zip(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
                 result.warn(f'{info.filename}: {warning}')
 
 
-def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, previews: dict[str, bytes] | None = None) -> Result:
+def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, previews: dict[str, bytes] | None = None, original_images: OriginalImages | None = None) -> Result:
     if not stream.read(1):
         raise ExtractionError('Невозможно извлечь содержимое пустого файла.')
     stream.seek(0)
-    result = Result(kind, previews)
+    result = Result(kind, previews, original_images)
     try:
         if kind in RASTER:
             record = _image_record(stream, name, kind, previews)
@@ -783,6 +799,10 @@ def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, preview
             if record.pop('metadata_warning', None):
                 result.warn('Часть EXIF не удалось прочитать.')
             result.metadata.update({key: record[key] for key in ('width', 'height', 'frames')})
+            if original_images is not None:
+                stream.seek(0)
+                if original_images.remaining:
+                    original_images.add(record['sha256'], stream.read(original_images.remaining + 1))
             result.add_image(record)
         elif kind == 'PDF':
             with apply_configuration(**PDF_LIMITS):
@@ -806,13 +826,13 @@ def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, preview
     return result
 
 
-def extract(path: Path, filename: str, *, previews: dict[str, bytes] | None = None) -> dict:
+def extract(path: Path, filename: str, *, previews: dict[str, bytes] | None = None, original_images: OriginalImages | None = None) -> dict:
     """Inspect a file stored locally under a server-controlled name."""
     kind = EXTENSIONS.get(Path(filename).suffix.lower())
     if not kind:
         raise ExtractionError('Формат файла не поддерживается.')
     with path.open('rb') as stream:
-        result = _extract(stream, filename, kind, ReadBudget(), previews)
+        result = _extract(stream, filename, kind, ReadBudget(), previews, original_images)
         serialized = result.serialize()
         serialized['sha256'] = _digest(stream, 'sha256')
         serialized['size'] = path.stat().st_size

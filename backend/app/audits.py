@@ -14,7 +14,8 @@ from .db import connect, database_path
 from .deepseek import analyze
 from .rights import review_images
 from .evidence import check_legal, search_sources
-from .extraction import ExtractionError, extract
+from .extraction import ExtractionError, OriginalImages, extract
+from .image_report import public_image_review
 
 CHUNK_SIZE = 128 * 1024
 MAX_FILES = 10
@@ -79,6 +80,7 @@ def summary(row, result: dict) -> dict:
         created = created.replace(' ', 'T', 1) + '+00:00'
     return {
         'id': row['id'],
+        **({'batch_id': row['batch_id']} if row['batch_id'] else {}),
         'filename': row['filename'],
         'status': row['status'],
         'created_at': created,
@@ -102,7 +104,7 @@ def list_audits() -> list[dict]:
         return [summary(row, row_result(row)) for row in conn.execute('SELECT * FROM audits ORDER BY id DESC')]
 
 
-def get_audit(audit_id: int) -> dict | None:
+def get_audit(audit_id: int, *, diagnostic=False) -> dict | None:
     with connect() as conn:
         row = conn.execute('SELECT * FROM audits WHERE id = ?', (audit_id,)).fetchone()
     if row is None:
@@ -121,7 +123,33 @@ def get_audit(audit_id: int) -> dict | None:
                            'limitations': ['Предыдущая версия формата отчёта.']},
             'legacy_result': result,
         }
+    review = result.get('image_review')
+    if review and not diagnostic:
+        result['image_review'] = public_image_review(review)
+    if review and diagnostic:
+        for item in review.get('items', []):
+            item.pop('replacement', None)
+            item.pop('replacements', None)
+    ai = result.get('ai') or {}
+    if ai.get('provider') == 'mai':
+        ai['provider'] = 'custom'
+        ai['provider_label'] = 'OpenAI-compatible'
+        ai['warnings'] = [warning for warning in ai.get('warnings', []) if 'МАИ' not in warning]
+    result.pop('legacy_result', None)
+    if sources := result.get('sources'):
+        sources['warnings'] = [warning for warning in sources.get('warnings', [])
+                               if 'Локальный каталог логотипов охватывает' not in warning]
     return {**summary(row, result), 'result': result}
+
+
+def get_batch(batch_id: str, *, diagnostic=False) -> dict | None:
+    with connect() as conn:
+        row = conn.execute('SELECT errors_json FROM audit_batches WHERE id = ?', (batch_id,)).fetchone()
+        if not row:
+            return None
+        ids = conn.execute('SELECT id FROM audits WHERE batch_id = ? ORDER BY batch_position', (batch_id,)).fetchall()
+    items = [item for record in ids if (item := get_audit(record['id'], diagnostic=diagnostic))]
+    return {'batch_id': batch_id, 'items': items, 'errors': json.loads(row['errors_json'])}
 
 
 def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) -> dict:
@@ -198,7 +226,8 @@ def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) 
 
 def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analysis: bool,
               intended_use: str = 'unspecified', reverse_search: bool | None = None, *,
-              reference: tuple[str, list[str]] | None = None) -> dict:
+              reference: tuple[str, list[str]] | None = None,
+              batch_id: str | None = None, batch_position: int | None = None) -> dict:
     filename = display_filename(raw_filename)
     limit = settings.max_upload_mb * 1024 * 1024
     digest = hashlib.sha256()
@@ -218,12 +247,13 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
             raise ExtractionError('Файл пуст.')
         sha256 = digest.hexdigest()
         previews = {}
-        extracted = extract(pending, filename, previews=previews)
+        original_images = OriginalImages() if online_search else None
+        extracted = extract(pending, filename, previews=previews, original_images=original_images)
         reverse_enabled = online_search and reverse_search is not False
         image_review = review_images(extracted, intended_use, online_search, ai_analysis,
                                      previews if reverse_enabled else None,
-                                     report_previews=previews, reference=reference)
-        sources = search_sources(extracted, sha256, online_search)
+                                     report_previews=previews, reference=reference, original_images=original_images)
+        sources = search_sources(extracted, sha256, online_search, image_lookup=False)
         legal = check_legal(extracted)
         ai = analyze(extracted, sources, legal, ai_analysis, image_review=image_review)
         result = {'extraction': extracted, 'sources': sources, 'legal': legal, 'ai': ai, 'image_review': image_review,
@@ -234,9 +264,9 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
         raw_result = json.dumps(result, ensure_ascii=False, allow_nan=False)
         with connect() as conn:
             audit_id = conn.execute(
-                'INSERT INTO audits (filename, status, created_at, result_json, storage_id, sha256, size_bytes) '
-                'VALUES (?, ?, ?, ?, ?, ?, ?)',
-                (filename, 'completed', utc_now(), raw_result, storage_id, sha256, size),
+                'INSERT INTO audits (filename, status, created_at, result_json, storage_id, sha256, size_bytes, batch_id, batch_position) '
+                'VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                (filename, 'completed', utc_now(), raw_result, storage_id, sha256, size, batch_id, batch_position),
             ).lastrowid
             pending.replace(target)
             row = conn.execute('SELECT * FROM audits WHERE id = ?', (audit_id,)).fetchone()

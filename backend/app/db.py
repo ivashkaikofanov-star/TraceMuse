@@ -44,7 +44,11 @@ def init_db() -> None:
         )
         """)
         conn.execute('CREATE TABLE IF NOT EXISTS pixabay_cache (cache_key TEXT PRIMARY KEY, value TEXT NOT NULL, expires INTEGER NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS audit_batches (id TEXT PRIMARY KEY, errors_json TEXT NOT NULL)')
+        conn.execute('CREATE TABLE IF NOT EXISTS ai_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)')
         columns = {row["name"] for row in conn.execute("PRAGMA table_info(audits)")}
-        for name, field_type in {"storage_id": "TEXT", "sha256": "TEXT", "size_bytes": "INTEGER"}.items():
+        for name, field_type in {"storage_id": "TEXT", "sha256": "TEXT", "size_bytes": "INTEGER",
+                                 "batch_id": "TEXT", "batch_position": "INTEGER"}.items():
             if name not in columns:
                 conn.execute(f"ALTER TABLE audits ADD COLUMN {name} {field_type}")
+        conn.execute('CREATE INDEX IF NOT EXISTS audits_batch_position ON audits (batch_id, batch_position)')

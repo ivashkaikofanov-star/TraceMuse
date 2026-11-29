@@ -34,7 +34,6 @@ def install_pages(monkeypatch, pages):
         return PublicResponse(url, kind, data)
     monkeypatch.setattr(web_images, 'fetch', fetch)
     monkeypatch.setattr(rights, '_query', lambda *_args: {})
-    monkeypatch.setattr(rights, 'search_replacements', lambda *_args: [])
 
 
 @pytest.mark.parametrize(('licence_path', 'action'), [
@@ -48,7 +47,7 @@ def test_public_web_page_needs_an_image_specific_licence(tmp_path, monkeypatch, 
     previews = {}
     ex = extract(path, path.name, previews=previews)
     photo = 'https://files.example.net/photo.jpg'
-    origin = 'https://museum.example.org/collections/photo'
+    origin = 'https://museum.example.org/collection/photo'
     copy = 'https://journal.example.com/article'
     licence = 'https://creativecommons.org/' + (licence_path or 'licenses/by/4.0/')
     declaration = {'@type': 'ImageObject', 'contentUrl': photo if licence_path else '/different.jpg',
@@ -82,25 +81,26 @@ def test_blind_search_distinguishes_search_candidates_and_confirmed_resize(tmp_p
     resized = BytesIO()
     picture.resize((240, 160)).save(resized, 'JPEG', quality=61)
     install_pages(monkeypatch, {
-        found: ('text/html', b'<meta property="og:title" content="Mountain evening">'),
+        found: ('text/html', f'<meta property="og:title" content="Mountain evening"><meta property="og:image" content="{photo}">'.encode()),
         photo: ('image/jpeg', resized.getvalue()),
         unavailable: FetchError('сайт ответил HTTP 403'),
     })
 
-    def reverse(copies):
+    def reverse(copies, *, provider):
         assert copies == previews
         result = SearchResult('found', [
             {'title': 'Mountain evening', 'url': found, 'thumbnail': photo},
             {'title': 'Archive', 'url': unavailable, 'thumbnail': photo},
         ], [{'provider': 'yandex', 'status': 'found'}], 'yandex')
+        if provider == 'lens':
+            result = SearchResult('no_results', [], [{'provider': 'lens', 'status': 'no_results'}], 'lens')
         return {sha: result for sha in copies}
 
     monkeypatch.setattr(rights, 'search_previews', reverse)
     review = rights.review_images(ex, 'commercial', True, False, previews, report_previews=previews)
-    assert review['reverse_checked'] == 1
     item, = review['items']
     confirmed, failed = item['web_matches']
-    assert item['reverse_search'] == 'found' and item['reverse_provider'] == 'Яндекс'
+    assert [attempt['provider'] for attempt in item['reverse_attempts']] == ['Яндекс', 'Google Lens']
     assert confirmed['url'] == found and confirmed['match_kind'] == 'transformed'
     assert failed['verification'] == 'unavailable' and '403' in failed['reason']
     assert item['rights']['action'] == 'unverified'
@@ -113,9 +113,9 @@ def test_empty_visual_index_still_uses_metadata_for_text_search(tmp_path, monkey
     picture.save(path, exif=description)
     previews = {}
     ex = extract(path, path.name, previews=previews)
-    monkeypatch.setattr(rights, '_reverse_matches', lambda images: (
-        'complete', {sha: {'search': 'no_results', 'links': []} for sha in images},
-    ))
+    monkeypatch.setattr(rights, 'search_previews', lambda images, *, provider: {
+        sha: SearchResult('no_results', [], [], provider) for sha in images
+    })
     terms = []
 
     def search(_client, _deadline, params):
@@ -124,9 +124,8 @@ def test_empty_visual_index_still_uses_metadata_for_text_search(tmp_path, monkey
         return {}
 
     monkeypatch.setattr(rights, '_query', search)
-    monkeypatch.setattr(rights, 'search_replacements', lambda *_args: [])
     item, = rights.review_images(ex, 'commercial', True, False, previews, report_previews=previews)['items']
-    assert item['reverse_search'] == 'no_results'
+    assert item['search_status'] == 'completed'
     assert terms == ['Mountain evening lake']
 
 
@@ -177,3 +176,53 @@ def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
     monkeypatch.setattr(public_web, '_fetch_direct', connect)
     with pytest.raises(FetchError, match='публичной сети'):
         public_web.fetch('https://public.example.org/', monotonic() + 5, 500)
+
+
+@pytest.mark.parametrize('yandex_available', [True, False])
+def test_lens_finds_license_after_unhelpful_yandex(tmp_path, monkeypatch, yandex_available):
+    _, path = raster(tmp_path)
+    previews = {}
+    ex = extract(path, path.name, previews=previews)
+    page = 'https://artist.example.com/work-123'
+    copy = 'https://example.org/redirected-photo'
+    media = 'https://artist.example.com/media.jpg'
+    declared = json.dumps({'@type': 'ImageObject', 'contentUrl': media,
+                           'license': 'https://creativecommons.org/licenses/by/4.0/', 'creator': 'Jane'})
+    install_pages(monkeypatch, {
+        copy: ('text/html', b'<p>The search thumbnail is absent from this page</p>'),
+        page: ('text/html', f'<script type="application/ld+json">{declared}</script>'.encode()),
+        media: ('image/jpeg', path.read_bytes()),
+    })
+    calls = []
+    def reverse(images, *, provider):
+        calls.append(provider)
+        available = provider == 'lens' or yandex_available
+        row = {'title': 'Example', 'url': page if provider == 'lens' else copy, 'thumbnail': media}
+        status = 'found' if available else 'unavailable'
+        return {sha: SearchResult(status, [row] if available else [], [{'provider': provider, 'status': status}], provider)
+                for sha in images}
+    monkeypatch.setattr(rights, 'search_previews', reverse)
+    result = rights.review_images(ex, 'commercial', True, False, previews)
+    assert calls == ['yandex', 'lens']
+    item, = result['items']
+    assert item['source']['url'] == page
+    assert item['rights']['action'] == 'credit'
+    assert all(link['url'] != copy or link['verification'] != 'verified' for link in item['web_matches'])
+
+    calls.clear()
+    result = rights.review_images(ex, 'commercial', True, False, previews, reference=('ref.pptx', [page]))
+    assert result['items'][0]['rights']['action'] == 'credit'
+    assert calls == []
+
+
+def test_filtered_candidates_remove_galleries_signin_and_tracking():
+    from app.reverse_search import license_links
+    values = [
+        'https://sso.passport.yandex.ru/push',
+        'https://ru.freepik.com/photos/forest/2',
+        'https://example.org/category/images',
+        'https://www.example.org/work/17?utm_source=index&id=5',
+        'http://example.org/work/17/?id=5&gclid=test',
+    ]
+    ranked = license_links([{'url': url} for url in values])
+    assert [item['url'] for item in ranked] == ['https://www.example.org/work/17?id=5']

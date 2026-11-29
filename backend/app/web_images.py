@@ -1,6 +1,5 @@
 """Verify image matches and material-specific declarations on public websites."""
 
-import base64
 import re
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
@@ -13,9 +12,10 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from PIL import Image, ImageChops, ImageStat
 
 from .evidence import PlainText, _plain
-from .extraction import image_phash, jpeg_preview, pixel_hash
+from .extraction import image_phash, pixel_hash
 from .license_evidence import extract_license, page_declarations
 from .public_web import FetchError, fetch, public_url
+from .reverse_search import source_key, source_url
 
 MAX_LINKS = 18
 MAX_DOWNLOAD = 6_000_000
@@ -36,8 +36,8 @@ def _target(value):
     parsed = urlsplit(url)
     if parsed.hostname in {'ya.ru', 'yandex.ru', 'yandex.com'} and parsed.path == '/images/search':
         query = parse_qs(parsed.query)
-        return public_url((query.get('img_url') or [''])[0])
-    return url
+        return source_url((query.get('img_url') or [''])[0])
+    return source_url(url)
 
 
 class ImagePage(HTMLParser):
@@ -85,8 +85,7 @@ def _image(data):
             raise FetchError('картинка превышает лимит или является анимацией')
         return {'sha256': sha256(data).hexdigest(), 'size': image.size,
                 'pixels': pixel_hash(image) if image.width * image.height <= 2_000_000 else None,
-                'phash': int(image_phash(image), 16), 'sample': _sample(image),
-                'preview': jpeg_preview(image, 360)}
+                'phash': int(image_phash(image), 16), 'sample': _sample(image)}
 
 
 def _difference(left, right):
@@ -156,6 +155,8 @@ def _page_images(response):
 
 
 def _describe(response, deadline, read, *, page_hint=None):
+    if not source_url(response.url):
+        raise FetchError('переход на служебную страницу')
     is_image = response.content_type.startswith('image/') or (
         response.content_type in {'', 'application/octet-stream'}
         and PurePosixPath(urlsplit(response.url).path).suffix.lower() in IMAGE_SUFFIXES
@@ -165,15 +166,12 @@ def _describe(response, deadline, read, *, page_hint=None):
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
-    own_images = {url for url, _ in entries}
     candidates, errors = [], []
     if page_hint:
-        # The index identifies a particular file on the page. Keep page licence data
-        # tied to the same URL if the publisher declares it.
-        hints = [url for url in page_hint if url != response.url]
-        known = dict(entries)
-        entries = list(dict.fromkeys([*known, *hints]))[:5]
-        entries = [(url, known.get(url, [])) for url in entries]
+        # A search thumbnail may help prioritize an image already present on the
+        # page. It cannot establish a link between a page and an unrelated copy.
+        hints = set(page_hint)
+        entries.sort(key=lambda entry: entry[0] not in hints)
     for url, declarations in entries:
         try:
             media = read(url, deadline, MAX_DOWNLOAD)
@@ -183,8 +181,8 @@ def _describe(response, deadline, read, *, page_hint=None):
             continue
         candidates.append({**record, 'url': response.url, 'media': media.url, 'title': page.title,
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
-                           'page_data': response.data, 'image_on_page': url in own_images})
-    original = public_url(urljoin(response.url, page.original or page.canonical))
+                           'page_data': response.data, 'image_on_page': True, 'image_data': media.data})
+    original = source_url(urljoin(response.url, page.original or page.canonical))
     return candidates, original if original != response.url else None, errors
 
 
@@ -201,11 +199,14 @@ def _material(candidate, match, deadline, read):
     if rank == 2:
         return result, None
 
-    record = {'title': title, 'url': candidate['url'], 'author': '', 'match': message, 'match_kind': kind}
+    record = {'title': title, 'url': candidate['url'], 'media_url': candidate['media'],
+              'author': '', 'match': message, 'match_kind': kind}
+    if not candidate.get('image_on_page') or not source_url(candidate['url'], reverse=True):
+        return result, None
     evidence = extract_license(
         candidate['url'], candidate['media'], page_data=candidate.get('page_data', b''),
         declarations=candidate.get('declarations', []), image_on_page=candidate.get('image_on_page', False),
-        deadline=deadline, read=read,
+        deadline=deadline, read=read, image_data=candidate.get('image_data'),
     )
     if evidence.get('source'):
         result['license_source'] = evidence['source']
@@ -231,7 +232,7 @@ def _material(candidate, match, deadline, read):
             return result, None
         if 'non-commercial use' in policy and 'commercial use requires permission' in policy:
             result.update(terms_url=BACKIEE_TERMS, terms='Для коммерческого использования нужно разрешение правообладателя.')
-            record['license_source'] = 'Условия Backiee'
+            record['license_source'] = 'Backiee'
             record['license'] = {'kind': 'backiee_personal', 'name': 'Backiee · личное использование',
                                  'url': BACKIEE_TERMS, 'commercial_allowed': False, 'restrictions': []}
             return result, record
@@ -273,7 +274,7 @@ def _inspect(target, deadline, read, hints):
     if not original and response.link:
         linked = re.search(r'<([^>]+)>\s*;\s*rel\s*=\s*"?canonical', response.link, re.IGNORECASE)
         if linked:
-            original = public_url(urljoin(response.url, linked[1]))
+            original = source_url(urljoin(response.url, linked[1]))
     if original and original != response.url:
         try:
             upstream = read(original, deadline, MAX_DOWNLOAD)
@@ -291,21 +292,29 @@ def _inspect(target, deadline, read, hints):
                         'reason': '; '.join(dict.fromkeys(reasons))[:320]}
 
 
-def compare_links(assets, urls, previews, *, image_hints=None):
+def compare_links(assets, urls, previews, *, image_hints=None, read=None):
     """Verify files on arbitrary public hosts while retaining per-link diagnostics."""
-    targets = list(dict.fromkeys(target for url in urls if (target := _target(url))))[:MAX_LINKS]
+    read = read or fetch
+    unique = {}
+    for url in urls:
+        if target := _target(url):
+            unique.setdefault(source_key(target), target)
+    targets = list(unique.values())[:MAX_LINKS]
     if not targets:
-        return {'checked': 0, 'eligible': 0, 'matched': 0}, {}
+        return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
     image_hints = image_hints or {}
     samples = {}
     for asset in assets:
         if data := previews.get(asset['sha256']):
-            with Image.open(BytesIO(data), formats=('JPEG',)) as image:
-                samples[asset['sha256']] = _sample(image)
+            try:
+                with Image.open(BytesIO(data), formats=('JPEG',)) as image:
+                    samples[asset['sha256']] = _sample(image)
+            except READ_ERRORS:
+                pass
     deadline = monotonic() + 15
     by_image, checks = {}, []
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_inspect, target, deadline, fetch, image_hints.get(target)) for target in targets]
+        futures = [pool.submit(_inspect, target, deadline, read, image_hints.get(target)) for target in targets]
         for future in futures:
             candidates, check = future.result()
             checks.append(check)
@@ -320,12 +329,13 @@ def compare_links(assets, urls, previews, *, image_hints=None):
                 check['status'] = 'matched'
     matches = {}
     policies = {}
+    license_deadline = monotonic() + 15
     for sha, entries in by_image.items():
         links, labels, materials = {}, [], []
         for match, item, origin in sorted(entries, key=lambda entry: entry[0][0]):
-            key = (item['url'], item['media'], match)
+            key = (source_key(item['url']), item['sha256'], match)
             if key not in policies:
-                policies[key] = _material(item, match, deadline + 4, fetch)
+                policies[key] = _material(item, match, license_deadline, read)
             evidence, material = policies[key]
             evidence = evidence | {'checked_url': origin}
             current = links.get(item['url'])
@@ -340,43 +350,3 @@ def compare_links(assets, urls, previews, *, image_hints=None):
         matches[sha] = {'links': list(links.values())[:6], 'labels': labels[:6], 'materials': materials[:6]}
     return {'checked': sum(check['status'] != 'unavailable' for check in checks),
             'eligible': len(targets), 'matched': len(matches), 'pages': checks}, matches
-
-
-def licensed_replacements(asset, suggestions, preview, deadline, excluded):
-    """Check distinct candidate images and return only previews with confirmed terms."""
-    sample = None
-    if preview:
-        with Image.open(BytesIO(preview), formats=('JPEG',)) as image:
-            sample = _sample(image)
-    choices = []
-    for result in suggestions[:6]:
-        if monotonic() >= deadline or len(choices) >= 3:
-            break
-        url = result['url']
-        if url in excluded:
-            continue
-        candidates, _ = _inspect(url, deadline, fetch, None)
-        for candidate in candidates:
-            if (not candidate.get('image_on_page') or candidate['url'] in excluded or min(candidate['size']) < 200
-                    or _match(asset, candidate, sample)):
-                continue
-            if (hint := result.get('image_url')):
-                # A search hit can lead to a gallery or a different card after a redirect.
-                actual, hinted = urlsplit(candidate['media']), urlsplit(hint)
-                if actual.hostname != hinted.hostname or actual.path != hinted.path:
-                    continue
-            _, material = _material(candidate, (0, 'pixels', 'Изображение на карточке'), deadline, fetch)
-            if not material:
-                continue
-            licence = material['license']
-            if (licence.get('commercial_allowed') is not True or licence.get('restrictions')
-                    or licence.get('derivatives_distribution_allowed') is not True
-                    or (licence.get('attribution_required') and not material['author'])):
-                continue
-            distance = ((int(asset['phash'], 16) ^ candidate['phash']).bit_count() if asset.get('phash') else None)
-            choices.append(material | {'preview': base64.b64encode(candidate['preview']).decode('ascii'),
-                                       'download_url': candidate['media'], 'description': '',
-                                       'distance': distance, 'relevance': 1})
-            excluded.add(material['url'])
-            break
-    return choices

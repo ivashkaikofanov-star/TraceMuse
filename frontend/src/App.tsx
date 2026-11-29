@@ -55,7 +55,7 @@ function AuditTable({ items, reports = false }: { items: AuditSummary[], reports
       </a>
       <Risk value={item.risk_level} />
       {reports ? <div className="report-actions">
-        <a className="button button-quiet button-compact" href={`/api/audits/${item.id}/report.pdf`} title={`Скачать PDF для ${item.filename}`} download><ArrowDownToLine size={15} />PDF</a>
+        <a className="button button-quiet button-compact" href={item.batch_id ? `/api/batches/${item.batch_id}/report.pdf` : `/api/audits/${item.id}/report.pdf`} title={`Скачать PDF для ${item.filename}`} download><ArrowDownToLine size={15} />PDF</a>
         <a className="button button-quiet button-compact" href={`/api/audits/${item.id}/report.json`} title={`Скачать JSON для ${item.filename}`} download><ArrowDownToLine size={15} />JSON</a>
       </div> : <a className="icon-button row-arrow" href={`#/audits/${item.id}`} aria-label={`Открыть проверку ${item.filename}`}><ChevronRight size={19} /></a>}
     </article>)}

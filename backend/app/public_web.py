@@ -3,8 +3,9 @@
 import http.client
 import ipaddress
 import socket
+from email.utils import parsedate_to_datetime
 from dataclasses import dataclass
-from time import monotonic
+from time import monotonic, time
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
 
@@ -26,7 +27,18 @@ TRANSLATION_PREFIXES = tuple(ipaddress.IPv6Network(prefix) for prefix in ('64:ff
 
 
 class FetchError(ValueError):
-    pass
+    def __init__(self, message, *, retry_after=0):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def retry_after(value) -> float:
+    try:
+        if value.isascii() and value.isdecimal():
+            return float(min(int(value), 86_400))
+        return max(0, min(86_400, parsedate_to_datetime(value).timestamp() - time()))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return 0
 
 
 @dataclass(frozen=True)
@@ -89,7 +101,8 @@ def _response(status, headers, chunks, deadline, limit):
             raise FetchError('переадресация без адреса')
         return location
     if not 200 <= status < 300:
-        raise FetchError(f'сайт ответил HTTP {status}')
+        raise FetchError(f'сайт ответил HTTP {status}',
+                         retry_after=(retry_after(headers.get('retry-after', '')) or 30) if status == 429 else 0)
     length = headers.get('content-length', '')
     if length.isascii() and length.isdecimal() and len(length) < 12 and int(length) > limit:
         raise FetchError('ответ превышает допустимый размер')

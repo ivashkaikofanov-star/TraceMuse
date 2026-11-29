@@ -1,4 +1,5 @@
 import hashlib
+import json
 import sqlite3
 from io import BytesIO
 from urllib.parse import urlencode
@@ -63,13 +64,21 @@ def test_upload_report_reopen_rerun_and_delete(isolated_data):
         assert data['sources']['status'] == 'local_only'
         assert data['legal']['status'] == 'manual_review'
         json_report = session.get(audit_url + '/report.json')
-        assert json_report.json() == detail
+        assert json_report.json()['result']['extraction'] == detail['result']['extraction']
         assert json_report.headers['content-disposition'].startswith('attachment;')
         pdf_report = session.get(audit_url + '/report.pdf')
         assert pdf_report.headers['content-type'] == 'application/pdf'
         reader = PdfReader(BytesIO(pdf_report.content))
-        assert any('Курсовая.html' in page.extract_text() for page in reader.pages)
+        assert any('Курсовая' in page.extract_text() and '.html' not in page.extract_text() for page in reader.pages)
+        batch_id = result['batch_id']
+        batch = session.get(f'/api/batches/{batch_id}').json()
+        assert [item['id'] for item in batch['items']] == [first['id'], second['id']]
+        pdf = PdfReader(BytesIO(session.get(f'/api/batches/{batch_id}/report.pdf').content))
+        text = ''.join(page.extract_text() for page in pdf.pages)
+        assert text.index('Курсовая') < text.index('source')
+        assert text.count('Trace') == 1
     with client() as session:
+        assert session.get(f'/api/batches/{batch_id}').json()['errors'] == result['errors']
         assert [entry['id'] for entry in session.get('/api/audits').json()['items']] == [second['id'], first['id']]
         rerun = session.post(audit_url + '/rerun', json={})
         assert rerun.status_code == 201, rerun.text
@@ -100,7 +109,7 @@ def test_input_errors_and_local_origin_guard(isolated_data):
 def test_source_presentation_verifies_link_without_granting_permission(isolated_data, monkeypatch):
     primary = BytesIO()
     Image.new('RGB', (200, 150), 'blue').save(primary, format='JPEG')
-    media = 'https://i.pinimg.com/originals/example.jpg'
+    media = 'https://publisher.example.org/image.jpg'
     nested = 'https://ya.ru/images/search?' + urlencode({'img_url': media})
     unsafe = 'https://ya.ru/images/search?' + urlencode({'img_url': 'https://127.0.0.1/example.jpg'})
     reference = BytesIO()
@@ -116,7 +125,7 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
 
     monkeypatch.setattr(web_images, 'fetch', fetch)
     monkeypatch.setattr(rights, '_query', lambda *_: {})
-    monkeypatch.setattr('app.audits.search_sources', lambda *_: {'status': 'complete', 'items': []})
+    monkeypatch.setattr('app.audits.search_sources', lambda *_args, **_kwargs: {'status': 'complete', 'items': []})
     files = [('files', ('photo.jpg', primary.getvalue())), ('reference', ('sources.pptx', reference.getvalue()))]
     with client() as session:
         assert session.post('/api/audits', files=files).status_code == 400
@@ -124,34 +133,37 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         assert response.status_code == 201, response.text
         audit_id = response.json()['items'][0]['id']
         audit_url = f'/api/audits/{audit_id}'
-        review = session.get(audit_url).json()['result']['image_review']
+        review = session.get(audit_url + '/report.json').json()['result']['image_review']
         assert review['linked_check'] == {'reference': 'sources.pptx', 'checked': 1, 'eligible': 1, 'matched': 1,
                                           'pages': [{'url': media, 'status': 'matched', 'reason': ''}]}
-        assert review['reverse_status'] == 'disabled'
+        assert not review['items'][0]['reverse_attempts']
         item, = review['items']
         assert item['web_matches'][0]['url'] == media
         assert item['rights']['action'] == 'unverified'
         assert len(list(upload_directory().glob('*.bin'))) == 1
         pdf = PdfReader(BytesIO(session.get(audit_url + '/report.pdf').content))
-        assert 'Файл совпал' in ''.join(page.extract_text() for page in pdf.pages)
+        text = ''.join(page.extract_text() for page in pdf.pages)
+        assert 'Источник лицензии: Не найден.' in text
+        assert 'reference' not in text
 
 
 def test_online_upload_runs_reverse_search_by_default(isolated_data, monkeypatch):
     data = BytesIO()
     Image.new('RGB', (120, 100), 'blue').save(data, format='JPEG')
-    attempts = [{'provider': 'yandex', 'status': 'no_results'}]
-    monkeypatch.setattr(rights, 'search_previews', lambda images: {
-        sha: SearchResult('no_results', [], attempts) for sha in images
+    monkeypatch.setattr(rights, 'search_previews', lambda images, *, provider: {
+        sha: SearchResult('no_results', [], [{'provider': provider, 'status': 'no_results'}], provider) for sha in images
     })
     monkeypatch.setattr(rights, '_query', lambda *_: {})
-    monkeypatch.setattr('app.audits.search_sources', lambda *_: {'status': 'complete', 'items': []})
+    monkeypatch.setattr('app.audits.search_sources', lambda *_args, **_kwargs: {'status': 'complete', 'items': []})
     with client() as session:
         response = session.post('/api/audits', files={'files': ('photo.jpg', data.getvalue())}, data={'online_search': 'true'})
         assert response.status_code == 201, response.text
         audit_id = response.json()['items'][0]['id']
-        result = session.get(f'/api/audits/{audit_id}').json()['result']
+        result = session.get(f'/api/audits/{audit_id}/report.json').json()['result']
         assert result['options']['reverse_search'] is True
-        assert result['image_review']['items'][0]['reverse_attempts'] == [{'provider': 'Яндекс', 'status': 'no_results'}]
+        assert result['image_review']['items'][0]['reverse_attempts'] == [
+            {'provider': 'Яндекс', 'status': 'no_results'}, {'provider': 'Google Lens', 'status': 'no_results'},
+        ]
 
 
 def test_original_database_migration(isolated_data):
@@ -175,36 +187,46 @@ def test_secret_validation_does_not_echo_input(isolated_data):
         assert invalid not in response.text
 
 
-def test_mai_settings_route_and_audit(isolated_data, monkeypatch):
-    monkeypatch.setattr(settings, 'ai_provider', 'mai')
-    monkeypatch.setattr(settings, 'mai_tls_verify', False)
-    monkeypatch.setattr(settings, 'mai_model', 'deepseek-v4.1-flash')
+
+def test_provider_settings_keys_generation_and_active_switch(isolated_data, monkeypatch):
+    calls = []
 
     def provider(request):
-        assert request.headers['authorization'] == 'Bearer sk-mai-test'
-        if request.url.path == '/v1/models':
-            return httpx.Response(200, json={'data': [{'id': 'deepseek-v4.1-flash'}]})
-        assert request.url.path == '/v1/chat/completions'
-        return httpx.Response(200, json={'choices': [{'message': {'content': '{"observations": []}'}}]})
+        calls.append(request.url.path)
+        assert request.headers['authorization'] == 'Bearer sk-unit-custom'
+        content = json.loads(request.content)
+        assert content['model'] == 'test-model'
+        answer = '{"trace_muse":true}' if len(calls) == 1 else '{"observations":[]}'
+        return httpx.Response(200, json={'choices': [{'message': {'content': answer}}]})
 
-    def mock_client(provider_id):
-        assert provider_id == 'mai'
-        return httpx.Client(base_url=deepseek.MAI_API_URL, transport=httpx.MockTransport(provider))
+    def mock_client(provider_id, config):
+        assert provider_id == 'custom'
+        assert config['base_url'] == 'https://api.example.org/v1'
+        return httpx.Client(base_url=config['base_url'], transport=httpx.MockTransport(provider))
 
     monkeypatch.setattr(deepseek, '_client', mock_client)
     with client() as session:
-        saved = session.put('/api/settings/mai', json={'api_key': 'sk-mai-test'})
-        assert saved.status_code == 200
-        assert saved.json()['ai'] == {
-            'provider': 'mai', 'label': 'МАИ', 'model': 'deepseek-v4.1-flash', 'configured': True, 'verify_tls': False,
-        }
-        assert 'sk-mai-test' not in saved.text
-        assert session.post('/api/settings/mai/test').json()['status'] == 'ok'
+        settings_url = '/api/settings/'
+        for name, key in [('openai', 'sk-unit-openai'), ('custom', 'sk-unit-custom')]:
+            data = {'api_key': key}
+            if name == 'custom':
+                data.update(model='test-model', base_url='https://api.example.org/v1')
+            saved = session.put(settings_url + name, json=data)
+            assert saved.status_code == 200
+            assert key not in saved.text
+        assert session.put(settings_url + 'active', json={'provider': 'custom'}).json()['ai']['provider'] == 'custom'
+        assert session.post(settings_url + 'custom/test').json()['status'] == 'ok'
         response = session.post('/api/audits', files={'files': ('sample.html', HTML)}, data={'ai_analysis': 'true'})
         assert response.status_code == 201
         audit_id = response.json()['items'][0]['id']
         result = session.get(f'/api/audits/{audit_id}').json()['result']['ai']
-        assert result['provider'] == 'mai' and result['status'] == 'ok'
+        assert result['provider'] == 'custom' and result['status'] == 'ok'
+        assert calls == ['/v1/chat/completions', '/v1/chat/completions']
+        assert 'sk-unit' not in session.get(settings_url.rstrip('/')).text
+        assert session.put(settings_url + 'active', json={'provider': 'off'}).json()['ai'] is None
+        removed = session.put(settings_url + 'openai', json={'api_key': ''}).json()
+        keys = {setting['provider']: setting['has_key'] for setting in removed['providers']}
+        assert keys['custom'] and not keys['openai']
 
 
 def test_recovery_after_interrupted_storage_change(isolated_data):

@@ -1,5 +1,6 @@
 export interface AuditSummary {
   id: number
+  batch_id?: string
   filename: string
   status: string
   created_at: string
@@ -56,57 +57,23 @@ interface EvidenceSection {
   [key: string]: unknown
 }
 
-export interface LicensedImage {
-  title: string
-  url: string
-  download_url?: string
-  author: string
-  license: { name: string, url?: string, usage_note?: string }
-  match?: string
-  match_kind?: 'bytes' | 'pixels' | 'transformed' | 'similar'
+export interface ImageCard {
+  status: 'keep' | 'credit' | 'restricted' | 'not_found' | 'failed'
+  locations: string[]
+  image: string | null
+  source_name?: string
+  source_url?: string
+  license?: string
+  explanation?: string
+  action?: string
   credit?: string
-  preview?: string
-  kind?: 'no_credit' | 'with_credit'
 }
 
 export interface ImageReview {
   status: string
   total: number
   checked: number
-  model_status?: string
-  reverse_status?: string
-  reverse_checked?: number
-  linked_check?: { checked: number, eligible: number, matched: number, reference?: string,
-    pages?: Array<{ url: string, status: string, reason: string }> }
-  items: Array<{
-    id: string
-    name: string
-    locations: string[]
-    status: 'credit' | 'reuse' | 'replace' | 'review' | 'no_query'
-    reason: string
-    original_preview?: string
-    reverse_search?: string
-    reverse_provider?: string
-    reverse_attempts?: Array<{ provider: string, status: string, message?: string }>
-    rights?: {
-      label: string
-      category: string
-      action: 'keep' | 'credit' | 'conditional' | 'restricted' | 'unverified'
-      detail: string
-      warning: string
-      changes: string
-      license_source?: string
-      license_type?: string
-      next_action?: string
-    }
-    source?: LicensedImage | null
-    replacement?: LicensedImage
-    replacements?: LicensedImage[]
-    credit?: string
-    web_matches: Array<{ title: string, url: string, match: string, terms?: string, terms_url?: string,
-      author?: string, page_author?: string, publisher?: string, verification?: string, reason?: string,
-      license_source?: string }>
-  }>
+  cards: ImageCard[]
 }
 
 export interface Audit extends AuditSummary {
@@ -129,18 +96,30 @@ export interface AuditOptions {
 }
 
 export interface UploadResult {
+  batch_id?: string
   items: AuditSummary[]
   errors: Array<{ filename: string, message: string }>
 }
 
+export type ProviderId = 'deepseek' | 'openai' | 'gemini' | 'anthropic' | 'mistral' | 'openrouter' | 'custom' | 'ollama'
+
+export interface AiProvider {
+  provider: ProviderId
+  label: string
+  model: string
+  base_url: string
+  cabinet: string
+  requires_key: boolean
+  has_key: boolean
+  configured: boolean
+  json_mode: boolean
+}
+
 export interface Settings {
-  deepseek_configured: boolean
-  deepseek_model: string
-  ai: { provider: "deepseek" | "mai", label: string, model: string, configured: boolean, verify_tls: boolean }
+  ai: AiProvider | null
+  active_provider: ProviderId | 'off'
+  providers: AiProvider[]
   legal_registries: Registry[]
-  reverse_search_configured?: boolean
-  bright_data_configured?: boolean
-  pixabay_configured?: boolean
 }
 
 export interface Health {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ArrowDownToLine, ArrowLeft, ArrowUpRight, FileSearch, LoaderCircle, RotateCcw, Trash2 } from 'lucide-react'
 import { describeError, formatDate, formatSize, json, request, safeHref, statusLabel } from './api'
-import type { Audit, AuditSummary, Extraction, Registry, Source } from './api'
+import type { Audit, AuditSummary, Extraction, Registry } from './api'
 import { Notice, PageTitle, Risk } from './ui'
 import { AuditConsent, localOptions } from './NewAudit'
 import { ImageReviewSection } from './ImageReview'
@@ -80,32 +80,6 @@ function Extracted({ data }: { data: Extraction }) {
   </section>
 }
 
-function SourceItem({ item }: { item: Source }) {
-  const license = item.license
-  const brandReference = item.method === 'brand_visual' || item.method === 'brand_text'
-  const rights = [item.creator ? ['Автор по данным источника', item.creator] : null, item.rightsholder ? ['Правообладатель', displayValue(item.rightsholder)] : null]
-  return <article className="evidence-item">
-    <h3><ExternalLink url={item.url}>{item.title || item.url}</ExternalLink></h3>
-    {brandReference && <small>Справка о бренде</small>}
-    {item.match && <p>{item.match}</p>}
-    <div className="evidence-meta">
-      {item.confidence && <span>Уверенность: {statusLabel(item.confidence)}</span>}
-      {item.checked_at && <span>{formatDate(item.checked_at)}</span>}
-    </div>
-    <dl className="fact-grid">
-      <div><dt>{brandReference ? 'Права на материал' : 'Лицензия'}</dt><dd>{!license ? (brandReference ? 'Не установлены' : 'Не установлена') : typeof license === 'string' ? license :
-        <>{license.url ? <ExternalLink url={license.url}>{license.name}</ExternalLink> : license.name}{license.status && <small>{statusLabel(license.status)}</small>}</>}</dd></div>
-      {rights.map(pair => pair && <div key={pair[0]}><dt>{pair[0]}</dt><dd>{pair[1]}</dd></div>)}
-      {typeof license === 'object' && license && <>
-        <div><dt>Коммерческое использование</dt><dd>{statusLabel(license.commercial_use)}</dd></div>
-        <div><dt>Изменение</dt><dd>{statusLabel(license.modification)}</dd></div>
-        <div><dt>Атрибуция</dt><dd>{statusLabel(license.attribution)}</dd></div>
-      </>}
-    </dl>
-    {typeof license === 'object' && license && <Warnings lines={license.restrictions} />}
-  </article>
-}
-
 function RegistryItem({ item }: { item: Registry }) {
   return <article className="evidence-item">
     <h3><ExternalLink url={item.url}>{item.title}</ExternalLink></h3>
@@ -165,11 +139,15 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
 
   const result = audit?.result
   const assessment = result?.assessment
-  const sources = result?.sources
+  const sourceLabels = [...new Set((result?.image_review?.cards ?? []).flatMap(card =>
+    card.source_name && card.license ? [`${card.source_name} · ${card.license}`] : [],
+  ))]
   const legal = result?.legal
   const ai = result?.ai
   const downloadButtons = audit?.status === 'completed' && <>
-    <a className="button button-primary" href={`/api/audits/${id}/report.pdf`} download><ArrowDownToLine size={17} /> PDF</a>
+    <a className="button button-primary" href={audit.batch_id ? `/api/batches/${audit.batch_id}/report.pdf` : `/api/audits/${id}/report.pdf`} download>
+      <ArrowDownToLine size={17} /> {audit.batch_id ? 'Общий PDF' : 'PDF'}
+    </a>
     <a className="button button-secondary" href={`/api/audits/${id}/report.json`} download><ArrowDownToLine size={17} /> JSON</a>
   </>
 
@@ -179,9 +157,9 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
 
   return <>
     {back}
-    <PageTitle title={audit.filename} description={`Проверка №${audit.id} · ${formatDate(audit.created_at)} · ${statusLabel(audit.status)}`} actions={downloadButtons} />
+    <PageTitle title={audit.filename.replace(/\.[^.]+$/, '') || audit.filename} description={`Проверка №${audit.id} · ${formatDate(audit.created_at)} · ${statusLabel(audit.status)}`} actions={downloadButtons} />
     {result?.image_review && <ImageReviewSection review={result.image_review} />}
-    <details className="panel result-panel evidence-details" open={!(result?.image_review?.items ?? []).some(item => item.rights)}>
+    <details className="panel result-panel evidence-details" open={!result?.image_review?.cards.length}>
     <summary>Доказательства и подробности проверки</summary>
     <section className="panel result-panel verdict">
       <div className="section-heading"><h2>Оценка риска</h2><Risk value={assessment?.level ?? audit.risk_level} /></div>
@@ -201,9 +179,8 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
       {result?.extraction && <Extracted data={result.extraction} />}
       <div className="results-stack">
         <section className="panel result-panel">
-          <div className="section-heading"><h2>Источники и лицензии</h2>{sources && <span className="code-pill">{sources.status === 'local_only' ? statusLabel(sources.status) : `Commons · ${statusLabel(sources.status)}`}</span>}</div>
-          <Warnings lines={sources?.warnings} />
-          {sources?.items?.length ? sources.items.map((item, index) => <SourceItem key={index} item={item} />) : <p className="muted">В отчёте нет источников.</p>}
+          <div className="section-heading"><h2>Источники и лицензии</h2></div>
+          {sourceLabels.length ? <BulletList items={sourceLabels} /> : <p className="muted">Подтверждённых лицензий нет.</p>}
         </section>
         <section className="panel result-panel">
           <div className="section-heading"><h2>Правовые сведения</h2>{legal && <span className="code-pill">{statusLabel(legal.status)}</span>}</div>
@@ -211,7 +188,7 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
           {legal?.items?.length ? legal.items.map((item, index) => <RegistryItem key={index} item={item} />) : <p className="muted">В отчёте нет сведений из реестров.</p>}
         </section>
         <section className="panel result-panel">
-          <div className="section-heading"><h2>{ai?.provider === 'mai' ? 'Анализ с МАИ' : 'Анализ ИИ'}</h2>{ai && <span className="code-pill">{statusLabel(ai.status)}</span>}</div>
+          <div className="section-heading"><h2>Анализ ИИ</h2>{ai && <span className="code-pill">{statusLabel(ai.status)}</span>}</div>
           {ai?.summary && <p>{ai.summary}</p>}
           <BulletList items={ai?.observations?.map(displayValue)} />
           <Warnings lines={ai?.warnings} />

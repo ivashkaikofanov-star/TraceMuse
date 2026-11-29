@@ -61,10 +61,14 @@ with sync_playwright() as p:
         assert len(mixed['items']) == len(mixed['errors']) == 1
         audit_id = mixed['items'][0]['id']
         created_ids.add(audit_id)
-        expect(page.get_by_role('heading', name='Проверки готовы')).to_be_visible()
+        expect(page.get_by_role('heading', name='Пакет проверен частично')).to_be_visible()
         expect(page.get_by_role('alert')).to_contain_text('пустой-документ.pdf')
+        with page.expect_download() as group:
+            page.get_by_role('link', name='Скачать общий PDF').click()
+        assert group.value.path().read_bytes().startswith(b'%PDF-')
+        assert mixed['batch_id'] in group.value.suggested_filename
         page.get_by_role('link', name=fixture['name']).click()
-        expect(page.get_by_role('heading', name=fixture['name'])).to_be_visible()
+        expect(page.get_by_role('heading', name=Path(fixture['name']).stem)).to_be_visible()
         expect(page.locator('.extract-text')).to_contain_text('Combined browser scenario')
         expect(page.get_by_role('link', name='https://example.org/source')).to_have_attribute('href', 'https://example.org/source')
         detail = page.request.get(f'{base}api/audits/{audit_id}').json()
@@ -73,9 +77,10 @@ with sync_playwright() as p:
 
         for extension, prefix in [('pdf', b'%PDF-'), ('json', b'{')]:
             with page.expect_download() as downloaded:
-                page.get_by_role('link', name=extension.upper(), exact=True).click()
+                page.get_by_role('link', name='Общий PDF' if extension == 'pdf' else extension.upper(), exact=True).click()
             assert downloaded.value.failure() is None
-            assert downloaded.value.suggested_filename == f'TraceMuse-{audit_id}.{extension}'
+            report_id = mixed['batch_id'] if extension == 'pdf' else audit_id
+            assert downloaded.value.suggested_filename == f'TraceMuse-{report_id}.{extension}'
             assert downloaded.value.path().read_bytes().startswith(prefix)
         page.get_by_role('link', name='Отчёты', exact=True).click()
         expect(page.get_by_role('heading', name='Отчёты')).to_be_visible()
@@ -97,10 +102,16 @@ with sync_playwright() as p:
         created_ids.remove(rerun_id)
 
         page.get_by_role('link', name='Настройки').click()
-        expect(page.get_by_role('heading', name='DeepSeek API')).to_be_visible()
-        expect(page.get_by_text('Ключ отсутствует', exact=False)).to_be_visible()
-        expect(page.get_by_role('button', name='Проверить подключение')).to_be_disabled()
-        expect(page.get_by_role('heading', name='Официальные реестры')).to_be_visible()
+        expect(page.get_by_role('heading', name='DeepSeek', exact=True)).to_be_visible()
+        expect(page.get_by_text('Ключ отсутствует', exact=True).first).to_be_visible()
+        expect(page.get_by_role('button', name='Проверить подключение')).to_have_count(8)
+        expect(page.get_by_role('button', name='Проверить подключение').first).to_be_disabled()
+        expect(page.get_by_role('heading', name='Google Gemini')).to_be_visible()
+        expect(page.get_by_text('МАИ', exact=False)).to_have_count(0)
+        page.get_by_label('Активный провайдер ИИ').select_option('off')
+        expect(page.get_by_label('Активный провайдер ИИ')).to_have_value('off')
+        if shots:
+            page.screenshot(path=shots / 'settings-desktop.png', full_page=True, animations='disabled')
         assert not errors, errors
 
         mobile = browser.new_context(viewport={'width': 390, 'height': 844}, is_mobile=True, device_scale_factor=1, has_touch=True, locale='ru-RU', timezone_id='Europe/Moscow')
@@ -123,7 +134,7 @@ with sync_playwright() as p:
         mobile_id = mobile_uploaded.value.json()['items'][0]['id']
         created_ids.add(mobile_id)
         expect(phone).to_have_url(f'{base}#/audits/{mobile_id}')
-        expect(phone.get_by_role('heading', name=second['name'])).to_be_visible()
+        expect(phone.get_by_role('heading', name=Path(second['name']).stem)).to_be_visible()
         assert phone.evaluate("() => document.documentElement.scrollWidth === window.innerWidth")
         expect(phone.get_by_role('link', name='История', exact=True)).to_have_attribute('aria-current', 'page')
         if shots:

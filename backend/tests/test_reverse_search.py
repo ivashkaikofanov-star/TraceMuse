@@ -46,7 +46,7 @@ def test_yandex_supports_upload_and_recognizes_response_types(monkeypatch, tmp_p
     assert result.matches == ([MATCH] if response == 'normal' else [])
 
 
-def test_fallback_chain_is_ordered_and_bright_data_is_opt_in(monkeypatch, tmp_path):
+def test_fallback_chain_ignores_paid_engine_even_with_old_environment(monkeypatch, tmp_path):
     path = tmp_path / 'preview.jpg'
     path.write_bytes(b'preview')
     calls = []
@@ -72,10 +72,10 @@ def test_fallback_chain_is_ordered_and_bright_data_is_opt_in(monkeypatch, tmp_pa
     monkeypatch.setattr(settings, 'bright_data_proxy_user', 'example')
     monkeypatch.setattr(settings, 'bright_data_proxy_password', SecretStr('test'))
     result = reverse_search._lookup(path)
-    assert result.provider == 'bright_data'
-    assert result.matches == [MATCH]
-    assert calls == ['yandex', 'lens', 'bright_data']
-    assert [attempt['status'] for attempt in result.attempts] == ['captcha', 'no_results', 'found']
+    assert result.provider == 'lens'
+    assert result.matches == []
+    assert calls == ['yandex', 'lens']
+    assert [attempt['status'] for attempt in result.attempts] == ['captcha', 'no_results']
 
 
 def test_lens_worker_returns_standard_match_rows(monkeypatch, tmp_path):

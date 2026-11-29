@@ -2,6 +2,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Literal, get_args
+from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -15,14 +16,14 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, list_audits, original, recover_uploads, run_audit
+from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch, list_audits, original, recover_uploads, run_audit
 from .config import AIProvider, BACKEND_DIR, settings
-from .db import database_path, init_db
-from .deepseek import is_configured, provider_label, provider_model, save_key, test_connection, verify_tls
+from .db import connect, database_path, init_db
+from .deepseek import (PROVIDERS, active_provider, choose_provider, configure_provider, connection_settings,
+                       has_key, is_configured, list_models, test_connection)
 from .evidence import LEGAL_REGISTRIES
 from .extraction import ExtractionError, presentation_links
 from .report import render_pdf
-from .reverse_search import bright_data_configured
 
 logger = logging.getLogger(__name__)
 LOCAL_HOSTS = ['localhost', '127.0.0.1', '[::1]']
@@ -57,14 +58,22 @@ class AuditOptions(BaseModel):
     intended_use: IntendedUse = 'unspecified'
 
 
-class DeepSeekKey(BaseModel):
-    api_key: str = Field(max_length=512)
+class ProviderSettings(BaseModel):
+    api_key: str | None = Field(default=None, max_length=512)
+    model: str | None = Field(default=None, max_length=140)
+    base_url: str | None = Field(default=None, max_length=512)
+    label: str | None = Field(default=None, max_length=60)
+    json_mode: bool | None = None
+
+
+class ActiveProvider(BaseModel):
+    provider: AIProvider | Literal['off']
 
 
 @app.exception_handler(RequestValidationError)
 async def protect_secret_validation(request: Request, error: RequestValidationError):
     if request.method == 'PUT' and request.url.path.startswith('/api/settings/'):
-        return JSONResponse({'detail': 'Проверьте формат API-ключа.'}, status_code=422)
+        return JSONResponse({'detail': 'Проверьте значения в настройках подключения.'}, status_code=422)
     return await request_validation_exception_handler(request, error)
 
 
@@ -102,17 +111,29 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
         except ExtractionError as exc:
             raise HTTPException(422, f'Проверьте презентацию со ссылками. {exc}') from exc
     items, errors = [], []
-    for file in files:
+    batch_id = uuid4().hex if len(files) > 1 else None
+    if batch_id:
+        with connect() as conn:
+            conn.execute('INSERT INTO audit_batches (id, errors_json) VALUES (?, ?)', (batch_id, '[]'))
+    for position, file in enumerate(files):
         filename = file.filename or ''
         try:
             items.append(run_audit(file.file, filename, options.online_search, options.ai_analysis,
-                                   options.intended_use, options.reverse_search, reference=reference))
+                                   options.intended_use, options.reverse_search, reference=reference,
+                                   batch_id=batch_id, batch_position=position if batch_id else None))
         except ExtractionError as exc:
             errors.append({'filename': filename, 'message': str(exc)})
         except Exception as exc:
             logger.error('Audit failed (%s)', type(exc).__name__)
             errors.append({'filename': filename, 'message': 'Не удалось обработать файл. Проверьте свободное место и повторите попытку.'})
-    return {'items': items, 'errors': errors}
+    if batch_id:
+        with connect() as conn:
+            if items:
+                conn.execute('UPDATE audit_batches SET errors_json = ? WHERE id = ?',
+                             (json.dumps(errors, ensure_ascii=False), batch_id))
+            else:
+                conn.execute('DELETE FROM audit_batches WHERE id = ?', (batch_id,))
+    return {'items': items, 'errors': errors, **({'batch_id': batch_id} if batch_id and items else {})}
 
 
 @app.post('/api/audits', status_code=201, openapi_extra={
@@ -189,8 +210,8 @@ async def create_audits(request: Request):
     return JSONResponse(result, status_code=201 if result['items'] else 422)
 
 
-def require_audit(audit_id: int) -> dict:
-    audit = get_audit(audit_id)
+def require_audit(audit_id: int, *, diagnostic=False) -> dict:
+    audit = get_audit(audit_id, diagnostic=diagnostic)
     if audit is None:
         raise HTTPException(404, 'Проверка не найдена.')
     return audit
@@ -224,42 +245,68 @@ def remove_audit(audit_id: int):
 
 @app.get('/api/audits/{audit_id}/report.json')
 def json_report(audit_id: int):
-    return Response(json.dumps(require_audit(audit_id), ensure_ascii=False, indent=2), media_type='application/json',
+    return Response(json.dumps(require_audit(audit_id, diagnostic=True), ensure_ascii=False, indent=2), media_type='application/json',
                     headers={'Content-Disposition': f'attachment; filename="TraceMuse-{audit_id}.json"'})
 
 
 @app.get('/api/audits/{audit_id}/report.pdf')
 def pdf_report(audit_id: int):
-    return Response(render_pdf(require_audit(audit_id)), media_type='application/pdf',
+    return Response(render_pdf(require_audit(audit_id, diagnostic=True)), media_type='application/pdf',
                     headers={'Content-Disposition': f'attachment; filename="TraceMuse-{audit_id}.pdf"'})
+
+
+@app.get('/api/batches/{batch_id}')
+def batch_detail(batch_id: str):
+    batch = get_batch(batch_id)
+    if not batch:
+        raise HTTPException(404, 'Пакет проверок не найден.')
+    return batch
+
+
+@app.get('/api/batches/{batch_id}/report.pdf')
+def batch_report(batch_id: str):
+    batch = get_batch(batch_id, diagnostic=True)
+    if not batch:
+        raise HTTPException(404, 'Пакет проверок не найден.')
+    return Response(render_pdf(batch['items'], errors=batch['errors']), media_type='application/pdf',
+                    headers={'Content-Disposition': f'attachment; filename="TraceMuse-{batch_id}.pdf"'})
 
 
 @app.get('/api/settings')
 def get_settings():
-    provider = settings.ai_provider
-    return {'deepseek_configured': is_configured(), 'deepseek_model': settings.deepseek_model,
-            'ai': {'provider': provider, 'label': provider_label(provider), 'model': provider_model(provider),
-                   'configured': is_configured(provider), 'verify_tls': verify_tls(provider)},
-            'reverse_search_configured': True,
-            'bright_data_configured': bright_data_configured(),
-            'pixabay_configured': bool(settings.pixabay_api_key.get_secret_value().strip()),
-            'legal_registries': LEGAL_REGISTRIES}
+    provider = active_provider()
+    choices = [{**connection_settings(name), 'has_key': has_key(name), 'configured': is_configured(name)}
+               for name in PROVIDERS]
+    return {'ai': next((item for item in choices if item['provider'] == provider), None),
+            'active_provider': provider, 'providers': choices, 'legal_registries': LEGAL_REGISTRIES,
+            'deepseek_configured': has_key('deepseek'), 'deepseek_model': connection_settings('deepseek')['model']}
+
+
+@app.put('/api/settings/active')
+def set_active_provider(body: ActiveProvider):
+    choose_provider(body.provider)
+    return get_settings()
 
 
 @app.put('/api/settings/{provider}')
-def set_provider_key(provider: AIProvider, body: DeepSeekKey):
+def set_provider_settings(provider: AIProvider, body: ProviderSettings):
     try:
-        save_key(body.api_key, provider)
-    except ValueError:
-        raise HTTPException(422, 'Введите API-ключ в виде одной строки без пробелов.') from None
+        configure_provider(provider, **body.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
     except OSError:
-        raise HTTPException(500, 'Сохранить ключ не удалось. Проверьте доступ к локальному хранилищу.') from None
+        raise HTTPException(500, 'Сохранить настройки не удалось. Проверьте доступ к локальному хранилищу.') from None
     return get_settings()
 
 
 @app.post('/api/settings/{provider}/test')
 def verify_provider(provider: AIProvider):
     return test_connection(provider)
+
+
+@app.post('/api/settings/{provider}/models')
+def available_models(provider: AIProvider):
+    return list_models(provider)
 
 
 if (DIST_DIR / 'index.html').is_file():

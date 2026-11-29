@@ -20,6 +20,7 @@ from .public_web import FetchError, fetch, public_url
 FREEPIK_TERMS = 'https://www.freepik.com/legal/terms-of-use'
 UNSPLASH_TERMS = 'https://unsplash.com/license'
 PEXELS_TERMS = 'https://www.pexels.com/license/'
+PIXABAY_TERMS = 'https://pixabay.com/service/license-summary/'
 MAX_IMAGE = 6_000_000
 MAX_HTML = 1_500_000
 SOURCE_NAMES = {'json-ld': 'JSON-LD на сайте', 'microdata': 'Microdata на сайте'}
@@ -161,13 +162,16 @@ def _image_metadata(data, image_url, deadline, executable):
             image.write_bytes(data)
             response = subprocess.run(
                 [executable, '-json', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
-                 '-XMP-dc:Creator', '-IPTC:By-line', str(image)], capture_output=True, check=True,
+                 '-XMP-dc:Creator', '-EXIF:Artist', '-EXIF:Copyright', '-IPTC:By-line', '-IPTC:Credit', '-IPTC:Source',
+                 '-XMP-dc:Title', '-XMP-cc:License', '-XMP-dc:Source', str(image)], capture_output=True, check=True,
                 timeout=min(3, remaining),
             )
         payload = json.loads(response.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return {}
-    return payload[0] if isinstance(payload, list) and payload and isinstance(payload[0], dict) else {}
+    if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        return {}
+    return {key: value for key, value in payload[0].items() if key != 'SourceFile'}
 
 
 def _rights_page(url, deadline, read):
@@ -226,6 +230,8 @@ def _commons_section(data, url):
     paragraphs = []
     licences = {}
     for sibling in node.itersiblings():
+        if not isinstance(sibling.tag, str):
+            continue
         if sibling.tag in {'h1', 'h2', 'h3'} or 'mw-heading' in (sibling.get('class') or '').split():
             break
         paragraphs.append(sibling.text_content())
@@ -250,7 +256,9 @@ def _bank_rule(page_url, image_url):
     base = {'commercial_allowed': True, 'derivatives_distribution_allowed': True, 'restrictions': []}
     if host_matches(page.hostname, 'freepik.com') and host_matches(media.hostname, 'freepik.com'):
         paths = ('/free-photo/', '/free-vector/', '/free-psd/')
-        if page.path.startswith(paths) and media.path.startswith(paths):
+        asset = re.search(r'_(\d+)\.htm/?$', page.path)
+        if (asset and page.path.startswith(paths) and media.path.startswith(paths)
+                and re.search(rf'-{asset[1]}\.[a-z]+$', media.path, re.I)):
             return {'source': 'Правило Freepik', 'author': 'Freepik', 'url': FREEPIK_TERMS,
                     'license': base | {'kind': 'freepik_attribution', 'name': 'Только с атрибуцией · Freepik License',
                                        'attribution_required': True, 'url': FREEPIK_TERMS,
@@ -268,11 +276,18 @@ def _bank_rule(page_url, image_url):
                     'license': base | {'kind': 'pexels', 'name': 'Коммерческое использование разрешено · Pexels License',
                                        'attribution_required': False, 'url': PEXELS_TERMS,
                                        'usage_note': 'Лицензия Pexels допускает коммерческое использование с ограничениями площадки.'}}
+    if page.hostname in {'pixabay.com', 'www.pixabay.com'} and media.hostname == 'cdn.pixabay.com':
+        item = re.fullmatch(r'/(?:[a-z-]+/)?(?:photos|illustrations|vectors)/[^/]*?-(\d+)/?', page.path)
+        if item and re.search(rf'-{item[1]}(?:_\d+)?\.[a-z]+$', media.path, re.I):
+            return {'source': 'Pixabay', 'url': PIXABAY_TERMS,
+                    'license': base | {'kind': 'pixabay', 'name': 'Pixabay Content License',
+                                       'attribution_required': False, 'url': PIXABAY_TERMS,
+                                       'usage_note': 'Перепродажа или распространение изображения отдельно ограничены. Для изображённых людей и товарных знаков могут действовать отдельные права.'}}
     return {}
 
 
 def extract_license(page_url, image_url, *, page_data=None, declarations=None, image_on_page=None,
-                    deadline=None, read=fetch):
+                    deadline=None, read=fetch, image_data=None):
     """Return the best available evidence for this media URL."""
     deadline = monotonic() + 12 if deadline is None else deadline
     page_url, image_url = public_url(page_url), public_url(image_url)
@@ -297,8 +312,8 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
     metadata_note = {}
     if executable := _exiftool_executable():
         try:
-            media = read(image_url, deadline, MAX_IMAGE)
-            metadata = _image_metadata(media.data, image_url, deadline, executable)
+            data = image_data if image_data is not None else read(image_url, deadline, MAX_IMAGE).data
+            metadata = _image_metadata(data, image_url, deadline, executable)
             statement = field_url(metadata.get('WebStatement'))
             address = public_url(statement)
             notice = _plain(metadata.get('Rights') or metadata.get('CopyrightNotice'), 300)
@@ -306,8 +321,6 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
                 metadata_note = {'source': 'ExifTool · IPTC/XMP', 'url': address, 'notice': notice}
                 licence, terms = _rights_page(address, deadline, read)
                 metadata_note['notice'] = notice or terms
-                if licence.get('kind'):
-                    return metadata_note | {'license': licence, 'author': _name(metadata.get('Creator') or metadata.get('By-line'))}
             elif notice:
                 metadata_note = {'source': 'ExifTool · IPTC/XMP', 'notice': notice}
         except READ_ERRORS:

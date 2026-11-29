@@ -5,7 +5,7 @@ from dotenv import dotenv_values
 from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-AIProvider = Literal["deepseek", "mai"]
+AIProvider = Literal["deepseek", "openai", "gemini", "anthropic", "mistral", "openrouter", "custom", "ollama"]
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
 DEFAULT_EXIFTOOL_PATH = dotenv_values(BACKEND_DIR / ".env.defaults", interpolate=False).get("EXIFTOOL_PATH")
@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     app_env: str = "development"
     database_path: str = "data/tracemuse.sqlite3"
     max_upload_mb: int = Field(default=100, ge=1, le=200)
-    ai_provider: AIProvider = "deepseek"
+    ai_provider: AIProvider | Literal["mai", "off"] = "deepseek"
     mai_api_key: SecretStr = SecretStr("")
     mai_model: str = "deepseek-v4.1-flash"
     mai_tls_verify: bool = True

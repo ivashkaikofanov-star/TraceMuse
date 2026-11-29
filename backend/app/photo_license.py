@@ -42,16 +42,16 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
     if licence.get('commercial_allowed') is False:
         if kind == 'backiee_personal':
             return _decision(kind, licence['name'], 'restricted',
-                             'Площадка разрешает личное некоммерческое использование. Для коммерческой публикации получите разрешение правообладателя или замените изображение.')
+                             'Площадка разрешает личное некоммерческое использование. Для коммерческой публикации требуется разрешение правообладателя.')
         return _decision(kind, licence['name'], 'restricted',
-                         'Лицензия не разрешает коммерческое использование. Подпись не поможет: нужно отдельное разрешение или замена.')
+                         'Лицензия не разрешает коммерческое использование. Нужно отдельное разрешение правообладателя.')
     if branded:
         return _decision(kind, licence['name'], 'unverified',
                          'Условия на изображение найдены. Использование распознанного товарного знака требует отдельного основания; подписи для этого недостаточно.')
     if any(item != SHARE_ALIKE for item in licence.get('restrictions', [])):
         if kind == 'stock_download':
             return _decision(kind, licence['name'], 'conditional',
-                             'Откройте карточку материала, скачайте его с подходящей лицензией и сохраните подтверждение. Без такой лицензии используйте замену.')
+                             'Откройте карточку материала, скачайте его с подходящей лицензией и сохраните подтверждение. Для коммерческого использования нужна такая лицензия.')
         return _decision(kind, licence['name'], 'conditional',
                          'Источник указывает дополнительные ограничения. Готовая подпись сама по себе их не покрывает.',
                          warning=' '.join(item for item in licence['restrictions'] if item != SHARE_ALIKE))

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
-import { ArrowRight, FileText, Globe2, LoaderCircle, LockKeyhole, ScanLine, Upload, X } from 'lucide-react'
+import { ArrowDownToLine, ArrowRight, FileText, Globe2, LoaderCircle, LockKeyhole, ScanLine, Upload, X } from 'lucide-react'
 import { describeError, formatSize, request } from './api'
 import type { AuditOptions, AuditSummary, Settings, UploadResult } from './api'
 import { Notice, PageTitle } from './ui'
@@ -28,18 +28,23 @@ export function AuditConsent({ value, onChange, disabled = false }: {
     <p>Включайте эти параметры, если согласны передать указанные данные. При выключенных параметрах файл обрабатывается локально.</p>
     <label className="consent-choice">
       <input type="checkbox" checked={value.online_search} onChange={event => onChange({ ...value,
-        online_search: event.target.checked, ai_analysis: event.target.checked && Boolean(provider?.configured),
+        online_search: event.target.checked,
         reverse_search: event.target.checked,
       })} />
       <Globe2 size={18} />
-      <span><strong>Поиск источников онлайн</strong><small>Включает поиск по картинкам и проверку ссылок. Commons получит хеши и запросы, а Яндекс — короткие запросы для подбора замен. {settings?.pixabay_configured && 'Pixabay получит поисковые запросы для подбора замен. '}{provider?.configured ? `Модель ${provider.label} получит текстовый контекст и поможет выбрать замены. ` : ''}{provider?.configured && provider.verify_tls === false && 'Проверка сертификата МАИ отключена.'}</small></span>
+      <span><strong>Поиск источников онлайн</strong><small>TraceMuse сверяет ссылки и обращается к Wikimedia Commons.{provider?.configured && ` При включении анализа ИИ получатель текстового контекста: ${provider.label}.`}</small></span>
     </label>
     <label className="consent-choice">
       <input type="checkbox" checked={value.reverse_search ?? value.online_search} disabled={!value.online_search} onChange={event => onChange({ ...value, reverse_search: event.target.checked })} />
       <ScanLine size={18} />
-      <span><strong>Обратный поиск изображений</strong><small>Отправляет уменьшенные копии изображений в Яндекс. Если он не вернёт результаты, TraceMuse попробует Google Lens{settings?.bright_data_configured ? ' и затем Bright Data' : ''}.</small>
+      <span><strong>Обратный поиск изображений</strong><small>Отправляет уменьшенные копии изображений в Яндекс. Если Яндекс не поможет подтвердить условия, TraceMuse попробует Google Lens.</small>
       </span>
     </label>
+    {provider?.configured && <label className="consent-choice">
+      <input type="checkbox" checked={value.ai_analysis} onChange={event => onChange({ ...value, ai_analysis: event.target.checked })} />
+      <ScanLine size={18} />
+      <span><strong>Анализ ИИ</strong><small>{provider.label}{provider.provider === 'custom' ? ` (${provider.base_url})` : ''} получит текстовый контекст и сможет предложить запросы для поиска оригинала.</small></span>
+    </label>}
   </fieldset>
 }
 
@@ -190,7 +195,10 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
         </div>}
         {issues.length > 0 && <Notice error><ul className="messages">{issues.map((issue, index) => <li key={index}>{issue}</li>)}</ul></Notice>}
         {created.length > 0 && <div className="upload-results">
-          <h3>Проверки готовы</h3>
+          <h3>{issues.length ? 'Пакет проверен частично' : 'Проверки готовы'}</h3>
+          {created[0].batch_id && <a className="button button-primary" href={`/api/batches/${created[0].batch_id}/report.pdf`} download>
+            <ArrowDownToLine size={17} /> Скачать общий PDF
+          </a>}
           <ul>{created.map(audit => <li key={audit.id}><a className="text-link" href={`#/audits/${audit.id}`}>{audit.filename}<ArrowRight size={15} /></a></li>)}</ul>
           <a className="button button-secondary" href="#/history">Открыть историю</a>
         </div>}

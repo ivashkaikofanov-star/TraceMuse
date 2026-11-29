@@ -491,17 +491,21 @@ a, button, input, summary { outline-offset: 4px; }
 
 .archive-inventory summary { cursor: pointer; margin-bottom: 9px; font-size: 14px; font-weight: 650; }
 
-.image-action-heading, .image-action-links { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 14px; }
-.image-action-heading { justify-content: space-between; }
-.image-action { overflow-wrap: anywhere; }
-.image-credit { padding: 12px; margin-top: 12px; background: rgba(255, 255, 255, .03); border-radius: 8px; }
-.image-credit .muted { margin-left: 8px; }
-.image-replacement { margin-top: 14px; }
-.image-replacement h4 { margin: 0 0 8px; }
-.image-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 16px; }
-.image-original, .image-options .image-replacement { min-width: 0; margin: 0; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
-.image-original h4 { margin: 0 0 8px; }
-.report-photo { display: block; width: 100%; height: 180px; object-fit: contain; border-radius: 5px; background: #1a1918; }
-.photo-unavailable { min-height: 36px; padding: 8px; }
-.photo-warning { border-left: 2px solid var(--orange); padding-left: 8px; }
 .evidence-details > summary { cursor: pointer; margin-bottom: 8px; font-weight: 650; }
+
+.license-card {
+  max-width: 700px;
+  padding: 18px 0 26px;
+  margin: 0 auto;
+  overflow-wrap: anywhere;
+}
+.license-card + .license-card { border-top: 1px solid var(--line); }
+.license-card img { display: block; max-width: 100%; max-height: 480px; margin: 0 auto 12px; object-fit: contain; }
+.license-card p { margin: 7px 0; }
+.license-card .license-location { text-align: center; font-size: .875rem; margin: 8px 0 16px; }
+.license-credit { margin-top: 12px; }
+.provider-choice { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 18px; }
+.provider-choice select { padding: 8px 12px; color: var(--text); background: var(--panel); }
+.key-form label { display: grid; gap: 6px; }
+.key-form label.provider-toggle { display: flex; align-items: center; }
+.key-form input:not([type="checkbox"]) { width: 100%; }

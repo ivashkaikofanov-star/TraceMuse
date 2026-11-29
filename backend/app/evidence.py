@@ -299,7 +299,7 @@ def _visual_matches(client, checked, deadline, candidates, records, images, warn
         warnings.append("Публичные миниатюры кандидатов для визуального сравнения получить не удалось.")
 
 
-def search_sources(extraction: dict, sha256: str, enabled: bool) -> dict:
+def search_sources(extraction: dict, sha256: str, enabled: bool, *, image_lookup=True) -> dict:
     checked = datetime.now(UTC).isoformat()
     brand_signals = _brand_signals(extraction, checked)
     embedded = {}
@@ -308,15 +308,13 @@ def search_sources(extraction: dict, sha256: str, enabled: bool) -> dict:
             embedded[url] = _source(checked, parsed.hostname, url, "Ссылка из материала",
                                     "Страница и связь с первоисточником не проверены", method="embedded_url")
     warnings = [COMMONS_CAVEAT]
-    if extraction.get("images"):
-        warnings.append("Локальный каталог логотипов охватывает образцы Pepsi, adidas и Coca-Cola.")
     if brand_signals:
         warnings.append("Справочные признаки бренда помогают опознать обозначение. Они не подтверждают происхождение вашего файла или право использовать знак.")
     if not enabled:
         warnings.append("Пользователь не включил поиск в Wikimedia Commons.")
         return {"status": "local_only", "items": brand_signals + list(embedded.values()), "warnings": warnings}
 
-    images = extraction.get("images", [])[:24]
+    images = extraction.get("images", [])[:24] if image_lookup else []
     hashes = {}
     for image in images:
         value = image.get("sha1") or ""
@@ -324,13 +322,11 @@ def search_sources(extraction: dict, sha256: str, enabled: bool) -> dict:
             hashes.setdefault(value, image.get("name", "изображение"))
 
     requests = []
-    for value, name in list(hashes.items())[:2]:
+    for value, name in hashes.items():
         requests.append(("hash", {"list": "allimages", "aisha1": value, "ailimit": 3,
                                    "aiprop": "sha1|canonicaltitle|extmetadata"}, value, name))
-    if len(hashes) > 2:
-        warnings.append("Точный поиск SHA-1 ограничен первыми двумя различными изображениями.")
     titles = "|".join(sorted({title for url in embedded if (title := _commons_title(url))})[:4])
-    if titles:
+    if titles and image_lookup:
         requests.append(("link", {"titles": titles, "prop": "imageinfo", "iiprop": "extmetadata"}, None, None))
     for term in (_query_phrase(extraction), sha256 if re.fullmatch(r"[0-9a-f]{64}", sha256) else None):
         if term:

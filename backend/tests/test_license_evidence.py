@@ -26,7 +26,7 @@ def test_prioritize_stock_cards_and_ignore_proxies_and_reposts():
         'https://commons.wikimedia.org/wiki/File:Forest.jpg', 'https://author.example.org/work',
     ]
     rows = [{'url': url, 'title': url} for url in paths]
-    assert [row['url'] for row in license_links(rows)] == [paths[9], paths[8], paths[7]]
+    assert [row['url'] for row in license_links(rows)] == [paths[i] for i in (9, 8, 7, 6, 10)]
     assert [row['url'] for row in license_links(rows[:7] + rows[10:])] == [paths[6], paths[10]]
 
 
@@ -92,8 +92,8 @@ def test_exiftool_uses_linked_rights_statement(monkeypatch):
     monkeypatch.setattr(license_evidence.subprocess, 'run', run)
     result = license_evidence.extract_license(page, media, page_data=b'', read=read)
     assert result['source'] == 'ExifTool · IPTC/XMP'
-    assert result['license']['kind'] == 'cc_by'
-    assert result['author'] == 'Alice'
+    assert result['url'] == terms
+    assert not result.get('license')
 
 
 def test_stock_rules_require_image_and_keep_unsplash_plus_separate():
@@ -136,50 +136,3 @@ def test_commons_licensing_section_supplies_evidence_and_author():
     assert result['license']['kind'] == 'cc_by'
     assert result['notice'] == 'Released under CC BY 4.0'
     assert result['author'] == 'Alice'
-
-
-def test_yandex_replacement_requires_licensed_card_and_embeds_photo(tmp_path, monkeypatch):
-    original = tmp_path / 'forest lake.jpg'
-    Image.new('RGB', (600, 400), 'red').save(original, 'JPEG')
-    replacement = BytesIO()
-    Image.new('RGB', (540, 360), 'blue').save(replacement, 'JPEG')
-    blocked = 'https://www.freepik.com/free-photo/forest_42.htm'
-    page = 'https://www.pexels.com/photo/forest-lake-123/'
-    media = 'https://images.pexels.com/photos/123/forest.jpg'
-
-    def read(url, _deadline, _limit):
-        if url == blocked:
-            raise FetchError('сайт ответил HTTP 403')
-        if url == page:
-            return PublicResponse(url, 'text/html', f'<meta property="og:image" content="{media}">'.encode())
-        assert url == media
-        return PublicResponse(url, 'image/jpeg', replacement.getvalue())
-
-    requests = []
-
-    def yandex(_client, _deadline, term):
-        requests.append(term)
-        return [{'title': 'Forest lake', 'url': page, 'image_url': media}]
-
-    monkeypatch.setattr(web_images, 'fetch', read)
-    monkeypatch.setattr(rights, '_query', lambda *_: {})
-    monkeypatch.setattr(rights, 'search_replacements', yandex)
-    previews = {}
-    extraction = extract(original, original.name, previews=previews)
-    report = rights.review_images(extraction, 'commercial', True, False, report_previews=previews,
-                                  reference=('sources.pptx', [blocked]))
-    assert requests == ['forest lake']
-    item, = report['items']
-    other, = item['replacements']
-    assert other['license']['kind'] == 'pexels'
-    assert base64.b64decode(other['preview']).startswith(b'\xff\xd8')
-    assert item['rights']['license_type'] == 'Не установлено'
-    assert item['rights']['next_action'] == 'Заменить'
-
-    from app.report import render_pdf
-    pdf = render_pdf({'filename': original.name, 'id': 1, 'status': 'completed',
-                      'result': {'extraction': extraction, 'image_review': report}})
-    reader = PdfReader(BytesIO(pdf))
-    text = ' '.join(page.extract_text() for page in reader.pages)
-    assert all(field in text for field in ('Источник лицензии', 'Тип лицензии', 'Действие', 'Требуется ручная проверка'))
-    assert sum(len(p.images) for p in reader.pages) >= 2
