@@ -42,10 +42,11 @@ IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'vk.com', 'mavink.com', 'spr
 
 
 class SearchError(ValueError):
-    def __init__(self, status: str, message: str, wait: float = 0):
+    def __init__(self, status: str, message: str, wait: float = 0, *, details=None):
         super().__init__(message)
         self.status = status
         self.wait = wait
+        self.details = details or {}
 
 
 @dataclass
@@ -182,7 +183,16 @@ async def _search_yandex(image_path):
                 if "Failed to extract search results" in str(exc):
                     return []
                 raise SearchError('unavailable', 'Яндекс вернул страницу в неожиданном формате.') from None
-    return _unique([_match(row.title, row.url, row.thumbnail) for row in result.raw[:MAX_RESULTS]])
+    matches = []
+    for row in result.raw[:MAX_RESULTS]:
+        if match := _match(row.title, row.url, row.thumbnail):
+            media = row.origin.get('originalImage')
+            if isinstance(media, dict) and (original := _url(media.get('url'))):
+                match['original_image'] = original
+            if description := _plain(row.content, 160):
+                match['description'] = description
+            matches.append(match)
+    return _unique(matches)
 
 
 def _yandex(image_path):
@@ -198,29 +208,33 @@ def _lens(image_path):
     if not python.is_file():
         raise SearchError('not_configured', 'Резерв Google Lens ещё не установлен.')
     result = subprocess.run([str(python), '-I', str(LENS_WORKER), str(image_path)], capture_output=True,
-                            timeout=45, encoding='utf-8', errors='replace', check=False)
+                            timeout=settings.lens_timeout_seconds, encoding='utf-8', errors='replace', check=False,
+                            env={**os.environ, 'TRACEMUSE_LENS_BUDGET': str(settings.lens_timeout_seconds)})
     if result.returncode or not result.stdout.strip():
         raise SearchError('unavailable', 'Процесс Google Lens завершился с ошибкой.')
     payload = json.loads(result.stdout.splitlines()[-1])
     status = payload['status']
-    if status == 'certificate_error':
-        raise SearchError('certificate_error', 'Chromium не смог проверить сертификат Google Lens.')
-    if status == 'missing_dependency':
-        raise SearchError('not_configured', 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.')
-    if status == 'no_usable_results':
-        raise SearchError(status, 'Google Lens вернул только служебные ссылки. Страницы с изображением не найдены.')
-    if status in {'captcha', 'rate_limited', 'unavailable', 'not_configured'}:
-        messages = {'captcha': 'Google Lens запросил капчу.',
-                    'rate_limited': 'Google Lens ограничил частоту запросов.',
-                    'unavailable': 'Google Lens не вернул доступную выдачу.',
-                    'not_configured': 'Для Google Lens требуется установить Chromium.'}
-        raise SearchError(status, messages[status])
+    details = payload.get('details') or {}
+    messages = {
+        'certificate_error': 'Chromium не смог проверить сертификат Google Lens.',
+        'not_configured': 'Для Google Lens требуется установить Chromium.',
+        'missing_dependency': 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.',
+        'no_usable_results': 'Google Lens вернул только служебные ссылки.',
+        'captcha': 'Google Lens запросил капчу.',
+        'rate_limited': 'Google Lens ограничил частоту запросов.',
+        'network_error': 'Сетевой запрос Google Lens не завершился.',
+        'parser_incompatible': 'Карточки источников Google Lens не распознаны до конца ожидания.',
+        'unavailable': 'Google Lens не вернул доступную выдачу.',
+    }
+    if status in messages:
+        reason = 'not_configured' if status == 'missing_dependency' else status
+        raise SearchError(reason, messages[status], details=details)
     matches = _unique([_match(row.get('title'), url, row.get('thumbnail'))
                        for row in payload['matches'][:MAX_RESULTS] if isinstance(row, dict)
                        and (url := source_url(row.get('url'), reverse=True))])
     if status == 'found' and not matches:
         raise SearchError('no_usable_results', 'В выдаче Google Lens не осталось пригодных для проверки страниц.')
-    return matches
+    return matches, details
 
 
 def _bright_candidates(data):
@@ -307,14 +321,20 @@ def _attempt(provider, engine, image_path):
                                 [{'provider': provider, 'status': 'rate_limited',
                                   'message': 'Ждём окончания ограничения сервиса.'}], provider)
     try:
-        matches = engine(image_path)
+        result = engine(image_path)
+        matches, details = result if isinstance(result, tuple) else (result, {})
         status = 'found' if matches else 'no_results'
-        return SearchResult(status, matches, [{'provider': provider, 'status': status}], provider)
+        attempt = {'provider': provider, 'status': status}
+        if details:
+            attempt['details'] = details
+        return SearchResult(status, matches, [attempt], provider)
     except SearchError as exc:
         if exc.wait:
             with _RATE_LOCK:
                 _RATE_LIMIT[provider] = monotonic() + exc.wait
         attempt = {'status': exc.status, 'message': str(exc)}
+        if exc.details:
+            attempt['details'] = exc.details
     except (TimeoutError, subprocess.TimeoutExpired, httpx.TimeoutException):
         attempt = {'status': 'unavailable', 'message': 'Время ожидания истекло.'}
     except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
@@ -337,7 +357,7 @@ def search_image(image_path: str | Path) -> list[dict[str, str]]:
     path = Path(image_path).resolve(strict=True)
     if not path.is_file():
         raise IsADirectoryError(path)
-    return _lookup(path).matches
+    return [{field: row[field] for field in ('title', 'url', 'thumbnail')} for row in _lookup(path).matches]
 
 
 def search_previews(previews: dict[str, bytes], *, provider: str | None = None) -> dict[str, SearchResult]:

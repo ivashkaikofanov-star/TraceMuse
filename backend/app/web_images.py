@@ -14,7 +14,7 @@ from PIL import Image, ImageChops, ImageStat
 
 from .evidence import PlainText, _plain
 from .extraction import image_phash, pixel_hash
-from .license_evidence import extract_license, page_declarations
+from .license_evidence import _name, extract_license, page_declarations
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
 
@@ -52,6 +52,10 @@ class ImagePage(HTMLParser):
         self.publisher = ''
         self.original = ''
         self.canonical = ''
+        self.source_links = []
+        self.read_title = False
+        self.anchor = ''
+        self.anchor_text = ''
 
     def handle_starttag(self, tag, attributes):
         attrs = dict(attributes)
@@ -69,12 +73,36 @@ class ImagePage(HTMLParser):
                 self.publisher = _plain(value, 150)
         if tag == 'link' and 'canonical' in rel:
             self.canonical = attrs.get('href') or ''
-        if tag in {'a', 'link'} and {'original', 'via'}.intersection(rel):
+        if tag in {'a', 'link'} and {'original', 'via', 'source'}.intersection(rel):
             self.original = self.original or (attrs.get('href') or '')
+        if tag == 'title':
+            self.read_title = True
+        if tag == 'a':
+            self.anchor = attrs.get('href') or ''
+            self.anchor_text = ''
         if tag == 'img' and len(self.photos) < 12:
             value = attrs.get('src') or attrs.get('data-src') or ''
             if value and not value.startswith('data:'):
                 self.photos.append(value)
+
+
+    def handle_data(self, data):
+        if self.read_title and not self.title:
+            self.title = _plain(data, 150)
+        if self.anchor and len(self.anchor_text) < 90:
+            self.anchor_text += data[:90]
+
+    def handle_endtag(self, tag):
+        if tag == 'title':
+            self.read_title = False
+        if tag == 'a':
+            if self.anchor and len(self.source_links) < 8 and re.fullmatch(
+                r'(?:source|original (?:image|photo|source)|image credit|фотоисточник|первоисточник|источник фото)',
+                ' '.join(self.anchor_text.split()).casefold().strip(':»« '),
+            ):
+                self.source_links.append(self.anchor)
+            self.anchor = ''
+            self.anchor_text = ''
 
 
 def _sample(image):
@@ -146,7 +174,7 @@ def _stock_card(url):
 def _page_images(response):
     page = ImagePage()
     page.feed(response.data.decode('utf-8', errors='replace'))
-    by_url, original = page_declarations(response.data, response.url)
+    by_url, original = page_declarations(response.data, response.url, source_links=page.source_links)
     page.original = page.original or original
     urls = list(by_url)
     if urlsplit(response.url).hostname in BACKIEE_HOSTS:
@@ -175,7 +203,7 @@ def _describe(response, deadline, read, *, page_hint=None):
         and PurePosixPath(urlsplit(response.url).path).suffix.lower() in IMAGE_SUFFIXES
     )
     if is_image:
-        return [{**_image(response.data), 'url': response.url, 'media': response.url, 'primary_media': True}], None, []
+        return [{**_image(response.data), 'url': response.url, 'media': response.url, 'primary_media': True}], [], []
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
@@ -198,8 +226,11 @@ def _describe(response, deadline, read, *, page_hint=None):
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
                            'page_data': response.data, 'image_on_page': True, 'image_data': media.data,
                            'primary_media': url in primary_media or bool(declarations)})
-    original = source_url(urljoin(response.url, page.original or page.canonical))
-    return candidates, original if original != response.url else None, errors
+    addresses = dict.fromkeys(
+        url for value in (page.original, page.canonical, *page.source_links)
+        if value and (url := source_url(urljoin(response.url, value))) and source_key(url) != source_key(response.url)
+    )
+    return candidates, list(addresses)[:5], errors
 
 
 def _material(candidate, match, deadline, read):
@@ -301,35 +332,49 @@ def _check_error(error):
 def _inspect(target, deadline, read, hints):
     reasons = []
     candidates = []
-    try:
-        response = read(target, deadline, MAX_DOWNLOAD)
-        candidates, original, reasons = _describe(response, min(deadline, monotonic() + 15), read, page_hint=hints)
-    except READ_ERRORS as exc:
-        return [], {'url': target, 'status': 'unavailable', 'reason': _check_error(exc)}
-
-    stock_card = _stock_card(response.url)
-    original = original or stock_card
-    if not original and response.link:
-        linked = re.search(r'<([^>]+)>\s*;\s*rel\s*=\s*"?canonical', response.link, re.IGNORECASE)
-        if linked:
-            original = source_url(urljoin(response.url, linked[1]))
-    if original and original != response.url:
+    pending = [(target, 0, False)]
+    visited = set()
+    source_failures = []
+    while pending and len(visited) < 5 and monotonic() < deadline:
+        url, depth, stock = pending.pop(0)
+        identity = source_key(url)
+        if identity in visited:
+            continue
+        visited.add(identity)
         try:
-            upstream = read(original, deadline, MAX_DOWNLOAD)
-            if original == stock_card and source_key(original) != source_key(upstream.url):
+            response = read(url, deadline, MAX_DOWNLOAD)
+            if stock and identity != source_key(response.url):
                 raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
-            found, _, errors = _describe(upstream, deadline, read)
+            visited.add(source_key(response.url))
+            found, originals, issues = _describe(response, min(deadline, monotonic() + 15), read,
+                                                  page_hint=hints if depth == 0 else None)
             candidates.extend(found)
-            reasons.extend(errors)
+            reasons.extend(issues)
         except READ_ERRORS as exc:
-            reasons.append(f'исходная страница {urlsplit(original).hostname}: '
-                           + _check_error(exc))
+            if not depth:
+                return [], {'url': target, 'status': 'unavailable', 'reason': _check_error(exc)}
+            source_failures.append(url)
+            reasons.append(f'исходная страница {urlsplit(url).hostname}: ' + _check_error(exc))
+            continue
+        if depth >= 3:
+            continue
+        stock_card = _stock_card(response.url)
+        if stock_card:
+            pending.append((stock_card, depth + 1, True))
+        pending.extend((original, depth + 1, False) for original in originals)
+        if response.link:
+            linked = re.search(r'<([^>]+)>\s*;\s*rel\s*=\s*"?canonical', response.link, re.IGNORECASE)
+            if linked and (canonical := source_url(urljoin(response.url, linked[1]))):
+                pending.append((canonical, depth + 1, False))
     if not candidates and not reasons:
         reasons.append('на странице не найдено доступное изображение для сверки')
     incomplete = (any(reason.startswith('Основное изображение:') for reason in reasons)
                   or not any(candidate.get('primary_media') for candidate in candidates))
-    return candidates, {'url': target, 'status': ('incomplete' if incomplete else 'checked') if candidates else 'unavailable',
-                        'reason': '; '.join(dict.fromkeys(reasons))[:320]}
+    check = {'url': target, 'status': ('incomplete' if incomplete else 'checked') if candidates else 'unavailable',
+             'reason': '; '.join(dict.fromkeys(reasons))[:320]}
+    if source_failures:
+        check['source_failures'] = source_failures
+    return candidates, check
 
 
 def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None):
@@ -387,7 +432,13 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
                 materials.append(material)
             if item.get('title'):
                 labels.append(item['title'])
-            elif urlsplit(item['url']).hostname in STOCK_CDNS:
+            if item.get('page_author'):
+                labels.append(item['page_author'])
+            for _, declaration in item.get('declarations', []):
+                labels.extend(filter(None, (_name(declaration.get(key)) for key in (
+                    'name', 'creator', 'copyrightHolder', 'creditText', 'identifier',
+                ))))
+            if not item.get('title') and urlsplit(item['url']).hostname in STOCK_CDNS:
                 labels.append(PurePosixPath(unquote(urlsplit(item['url']).path)).stem.split('_', 1)[0].replace('-', ' '))
         matches[sha] = {'links': list(links.values())[:6], 'labels': labels[:6], 'materials': materials[:6]}
     return {'checked': sum(check['status'] in {'checked', 'matched'} for check in checks),

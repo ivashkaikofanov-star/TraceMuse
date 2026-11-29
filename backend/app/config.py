@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     external_api_ca_file: str = ""
     web_connect_timeout: float = Field(6, ge=1, le=20)
     web_read_timeout: float = Field(8, ge=1, le=30)
+    lens_timeout_seconds: int = Field(45, ge=20, le=90)
+    openverse_search: bool = True
+    tesseract_path: str = ""
     bright_data_proxy_user: str = ""
     bright_data_proxy_password: SecretStr = SecretStr("")
     bright_data_ca_file: str = ""

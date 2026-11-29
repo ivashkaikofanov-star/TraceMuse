@@ -16,7 +16,7 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch, list_audits, original, recover_uploads, run_audit
+from .audits import MAX_FILES, AuditUnavailable, delete_audit, display_filename, get_audit, get_batch, list_audits, original, recover_uploads, retry_image, run_audit
 from .config import AIProvider, BACKEND_DIR, settings
 from .db import connect, database_path, init_db
 from .deepseek import (active_provider, choose_provider, configure_provider, connection_settings,
@@ -60,6 +60,11 @@ class AuditOptions(BaseModel):
     reverse_search: StrictBool | None = None
     intended_use: IntendedUse = 'unspecified'
     use_cache: StrictBool = True
+
+
+class ImageRetryOptions(BaseModel):
+    use_cache: StrictBool = False
+    reference_url: str | None = Field(default=None, max_length=2048)
 
 
 class ProviderSettings(BaseModel):
@@ -240,6 +245,16 @@ def rerun_audit(audit_id: int, options: AuditOptions = AuditOptions()):
                              options.intended_use, options.reverse_search, use_cache=options.use_cache)
     except KeyError as exc:
         raise HTTPException(404, 'Проверка не найдена.') from exc
+    except (ExtractionError, AuditUnavailable) as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post('/api/audits/{audit_id}/images/{image_id}/retry')
+def rerun_image(audit_id: int, image_id: str, options: ImageRetryOptions = ImageRetryOptions()):
+    try:
+        return retry_image(audit_id, image_id, use_cache=options.use_cache, reference_url=options.reference_url)
+    except KeyError as exc:
+        raise HTTPException(404, 'Проверка или изображение не найдены.') from exc
     except (ExtractionError, AuditUnavailable) as exc:
         raise HTTPException(422, str(exc)) from exc
 

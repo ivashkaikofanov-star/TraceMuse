@@ -271,3 +271,47 @@ def test_confirmed_evidence_cache_and_bypass(monkeypatch, tmp_path):
 
 def test_partial_search_is_not_a_negative_licence_result():
     assert image_cards({'items': [{'search_status': 'partial'}]})[0]['status'] == 'failed'
+
+
+def test_irrelevant_page_error_is_nonblocking_but_known_source_denial_remains():
+    state = rights._state()
+    state['engines'] = ['found', 'no_results']
+    state['commons'] = 'checked'
+    state['pages'] = [
+        {'url': 'https://example.org/gallery', 'status': 'unavailable'},
+        {'url': 'https://museum.example.org/image', 'status': 'checked'},
+    ]
+    assert rights._blocking_gaps(state) == []
+    state['pages'].append({'url': 'https://backiee.com/wallpaper/other/2', 'status': 'unavailable',
+                           'shared_reference': True})
+    assert rights._blocking_gaps(state) == []
+    state['pages'].append({'url': 'https://backiee.com/wallpaper/example/1', 'status': 'unavailable'})
+    assert rights._blocking_gaps(state) == ['priority_source_unavailable']
+
+
+def test_reverse_checks_indexed_media_even_when_the_search_page_is_filtered(monkeypatch):
+    media = 'https://img.magnific.com/premium-photo/forest-lake_123-456.jpg'
+    match = {'title': 'Wallpaper collection', 'url': 'https://example.org/gallery/collection',
+             'thumbnail': 'https://example.org/thumb.png', 'original_image': media}
+    monkeypatch.setattr(rights, 'search_previews', lambda *_args, **_kwargs: {
+        SHA256: SearchResult('found', [match], [], 'yandex'),
+    })
+    checked = []
+    monkeypatch.setattr(rights, '_check_pages', lambda _asset, _previews, urls, *_args, **_kwargs: checked.extend(urls))
+    state = rights._state()
+    rights._reverse({'sha256': SHA256}, b'image', {}, state, rights.AuditWeb(), 'yandex')
+    assert checked == [media]
+    assert state['materials'] == []
+
+
+def test_planner_sends_several_distinct_safe_queries(monkeypatch):
+    monkeypatch.setattr(deepseek, 'is_configured', lambda *_: True)
+    monkeypatch.setattr(deepseek, 'active_provider', lambda: 'deepseek')
+    monkeypatch.setattr(deepseek, '_credentials', lambda *_: 'fixture')
+    monkeypatch.setattr(deepseek, '_generation', lambda *_: {'queries': [
+        {'id': 'I1', 'terms': ['Alpine valley 12345', 'Alpine valley 12345', 'John Doe mountains',
+                               'https://bad.example.com/my-url']},
+        {'id': 'I99', 'terms': ['fictional image']},
+    ]})
+    plan = deepseek.plan_image_searches([{'id': 'I1'}, {'id': 'I2'}], 'commercial')
+    assert plan['queries'] == {'I1': {'source': 'Alpine valley 12345', 'terms': ['Alpine valley 12345', 'John Doe mountains']}}

@@ -158,7 +158,21 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
   return <>
     {back}
     <PageTitle title={audit.filename.replace(/\.[^.]+$/, '') || audit.filename} description={`Проверка №${audit.id} · ${formatDate(audit.created_at)} · ${statusLabel(audit.status)}`} actions={downloadButtons} />
-    {result?.image_review && <ImageReviewSection review={result.image_review} />}
+    {result?.image_review && <ImageReviewSection review={result.image_review}
+      retry={result.options?.online_search ? async (imageId, reference) => {
+        const update = await request<Audit>(`/audits/${id}/images/${imageId}/retry`,
+          json('POST', { use_cache: false, reference_url: reference || null }))
+        setAudit(current => {
+          if (!current?.result?.image_review || current.id !== update.id) return current
+          const review = current.result.image_review
+          const refreshed = update.result?.image_review
+          const card = refreshed?.cards.find(item => item.id === imageId)
+          if (!refreshed || !card) return current
+          return { ...current, result: { ...current.result, image_review: {
+            ...review, cards: review.cards.map(item => item.id === imageId ? card : item),
+          } } }
+        })
+      } : undefined} />}
     <details className="panel result-panel evidence-details" open={!result?.image_review?.cards.length}>
     <summary>Доказательства и подробности проверки</summary>
     <section className="panel result-panel verdict">

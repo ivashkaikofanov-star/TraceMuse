@@ -281,3 +281,48 @@ def test_ai_401_keeps_verified_licence_in_full_audit(isolated_data, monkeypatch)
         audit = session.get(f"/api/audits/{response.json()['items'][0]['id']}").json()['result']
         assert audit['ai']['status'] == 'error'
         assert audit['image_review']['cards'][0]['license'] == 'CC BY 4.0'
+
+
+def test_retry_a_single_image_keeps_other_proofs_and_updates_existing_pdf(isolated_data, monkeypatch):
+    from test_rights import image_info
+
+    images = []
+    for color in ('pink', 'green'):
+        photo = BytesIO()
+        Image.new('RGB', (120, 100), color).save(photo, 'JPEG')
+        images.append(photo.getvalue())
+    archive = BytesIO()
+    with ZipFile(archive, 'w') as file:
+        for index, photo in enumerate(images):
+            file.writestr(f'{index}.jpg', photo)
+    approved = {hashlib.sha1(images[0]).hexdigest(): 'First.jpg'}
+    checked = []
+
+    def query(_client, _deadline, params):
+        if digest := params.get('aisha1'):
+            checked.append(digest)
+            if digest in approved:
+                return {'allimages': [image_info(approved[digest], sha1=digest)]}
+        return {}
+
+    monkeypatch.setattr(rights, '_query', query)
+    monkeypatch.setattr('app.audits.search_sources', lambda *_, **__: {'status': 'complete', 'items': []})
+    with client() as session:
+        response = session.post('/api/audits', files={'files': ('images.zip', archive.getvalue())},
+                                data={'online_search': 'true', 'reverse_search': 'false'})
+        assert response.status_code == 201, response.text
+        path = '/api/audits/' + str(response.json()['items'][0]['id'])
+        cards = session.get(path).json()['result']['image_review']['cards']
+        verified = next(card for card in cards if card.get('source_url'))
+        missing = next(card for card in cards if not card.get('source_url'))
+        digest = hashlib.sha1(images[1]).hexdigest()
+        approved[digest] = 'Second.jpg'
+        checked.clear()
+        retry = session.post(f'{path}/images/{missing["id"]}/retry', json={'use_cache': False})
+        assert retry.status_code == 200, retry.text
+        assert checked == [digest]
+        updated = retry.json()['result']['image_review']['cards']
+        assert verified in updated
+        assert any(card.get('source_url', '').endswith('File:Second.jpg') for card in updated)
+        pdf = PdfReader(BytesIO(session.get(path + '/report.pdf').content))
+        assert sum(len(page.get('/Annots', [])) for page in pdf.pages) == 2

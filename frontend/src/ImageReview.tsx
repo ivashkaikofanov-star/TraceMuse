@@ -1,9 +1,28 @@
 import { useState } from 'react'
 import { Copy, ExternalLink } from 'lucide-react'
+import { describeError } from './api'
 import type { ImageCard, ImageReview } from './api'
 
-function ImageResult({ card }: { card: ImageCard }) {
+type Retry = (imageId: string, reference: string) => Promise<void>
+
+function ImageResult({ card, retry }: { card: ImageCard, retry?: Retry }) {
   const [copied, setCopied] = useState(false)
+  const [searching, setSearching] = useState(false)
+  const [reference, setReference] = useState('')
+  const [failure, setFailure] = useState('')
+
+  async function rerun() {
+    if (!card.id || !retry) return
+    setSearching(true)
+    setFailure('')
+    try {
+      await retry(card.id, reference.trim())
+    } catch (error) {
+      setFailure(describeError(error))
+    } finally {
+      setSearching(false)
+    }
+  }
 
   async function copyCredit() {
     if (!card.credit) return
@@ -34,13 +53,25 @@ function ImageResult({ card }: { card: ImageCard }) {
           </button>
         </div>}
       </>}
+    {retry && card.id && (card.status === 'failed' || card.status === 'not_found') &&
+      <form onSubmit={event => { event.preventDefault(); void rerun() }} aria-busy={searching}>
+        <p><button className="button button-secondary button-compact" type="submit" disabled={searching}>
+          {searching ? 'Ищем источники…' : 'Повторить поиск'}
+        </button></p>
+        <details>
+          <summary>Указать ссылку на источник</summary>
+          <label>Страница изображения <input type="url" value={reference}
+            onChange={event => setReference(event.target.value)} disabled={searching} /></label>
+        </details>
+        {failure && <p role="alert">{failure}</p>}
+      </form>}
   </article>
 }
 
-export function ImageReviewSection({ review }: { review: ImageReview }) {
+export function ImageReviewSection({ review, retry }: { review: ImageReview, retry?: Retry }) {
   if (!review.cards.length) return null
   return <section className="panel result-panel" aria-label="Права на изображения">
     <div className="section-heading"><h2>Права на изображения</h2></div>
-    {review.cards.map((card, index) => <ImageResult key={index} card={card} />)}
+    {review.cards.map((card, index) => <ImageResult key={card.id ?? index} card={card} retry={retry} />)}
   </section>
 }

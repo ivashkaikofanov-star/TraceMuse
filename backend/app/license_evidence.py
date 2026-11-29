@@ -60,7 +60,7 @@ def _image_urls(value, base):
     return urls
 
 
-def page_declarations(data, page_url):
+def page_declarations(data, page_url, *, source_links=None):
     """Index declarations by the media URL named within each record."""
     by_image = defaultdict(list)
     try:
@@ -91,7 +91,15 @@ def page_declarations(data, page_url):
             if 'CreativeWork' not in kinds or len(set(images)) == 1:
                 for url in dict.fromkeys(images):
                     by_image[url].append((SOURCE_NAMES[syntax], properties))
-        original = original or field_url(properties.get('isBasedOn'))
+        for field in ('isBasedOn', 'source', 'mainEntityOfPage'):
+            values = properties.get(field) or []
+            values = values if isinstance(values, list) else [values]
+            for value in values[:4]:
+                if address := field_url(value):
+                    if field == 'isBasedOn' and not original:
+                        original = address
+                    if source_links is not None and len(source_links) < 10:
+                        source_links.append(address)
         queue.extend((syntax, properties[key]) for key in ('@graph', 'image', 'mainEntity',
                                                            'associatedMedia', 'primaryImageOfPage')
                      if key in properties)

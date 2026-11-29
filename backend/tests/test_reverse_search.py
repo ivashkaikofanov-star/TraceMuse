@@ -1,5 +1,6 @@
 import json
 from html import escape
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -92,7 +93,7 @@ def test_lens_worker_returns_standard_match_rows(monkeypatch, tmp_path):
 
     monkeypatch.setattr(reverse_search, '_lens_python', lambda: interpreter)
     monkeypatch.setattr(reverse_search.subprocess, 'run', worker)
-    assert reverse_search._lens(photo) == [MATCH]
+    assert reverse_search._lens(photo) == ([MATCH], {})
 
 
 @pytest.mark.parametrize('worker_status', ('found', 'no_usable_results'))
@@ -113,8 +114,11 @@ def test_lens_does_not_count_google_service_links(monkeypatch, tmp_path, worker_
     assert reverse_search.license_links([service_link, MATCH]) == [MATCH]
 
 
-def test_lens_waits_for_publisher_after_service_link():
-    pages = iter([['https://ai.google/responsibility/'], ['https://example.org/photo']])
+def test_lens_collects_late_publisher_cards(monkeypatch):
+    clock = iter((0, 0, 0, 0.1, 0.1, 0.2, 0.2, 1.1))
+    monkeypatch.setattr('lens_worker.monotonic', lambda: next(clock))
+    pages = iter([['https://ai.google/responsibility/'], ['https://example.org/photo'],
+                  ['https://example.org/later'], []])
 
     class Page:
         waits = []
@@ -127,10 +131,10 @@ def test_lens_waits_for_publisher_after_service_link():
 
     page = Page()
     matches, _ = _wait_for_publisher_matches(
-        page, 1000, 100, lambda links: ([url for url in links if _is_publisher_link(url)], None)
+        page, 1000, 100, lambda links: ([SimpleNamespace(link=url) for url in links if _is_publisher_link(url)], None)
     )
-    assert matches == ['https://example.org/photo']
-    assert page.waits == [100]
+    assert [row.link for row in matches] == ['https://example.org/photo', 'https://example.org/later']
+    assert len(page.waits) == 3
 
 
 def test_bright_data_reuses_session_for_local_upload_and_result(monkeypatch, tmp_path):

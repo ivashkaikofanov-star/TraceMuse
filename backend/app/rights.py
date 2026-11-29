@@ -10,24 +10,26 @@ from io import BytesIO
 from threading import Lock
 import re
 from time import monotonic, time
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 from PIL import Image
 
 from . import web_images
+from .catalog_search import catalog_adapters
 from .db import connect
 from .deepseek import plan_image_searches
 from .evidence import HTTP_HEADERS, _catalog_meta, _file_url, _http_url, _license, _pages, _plain, _query, _read
 from .license_evidence import _exiftool_executable, _image_metadata, field_url
-from .public_web import FetchError
+from .public_web import FetchError, retry_after
 from .photo_license import CONFIRMED_MATCHES, commercial_conditions, photo_credit
-from .reverse_search import NAMES, license_links, search_previews, source_key, source_url
+from .reverse_search import NAMES, LICENSE_SITES, license_links, search_previews, source_key, source_url
+from .watermark import watermark_hints
 
 NETWORK_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError)
 STOP_WORDS = set('image photo picture logo photograph illustration background slide png jpg jpeg svg webp img file picture vector and with from this version crop copy of the in a by on is for corbis stock фотография слайд фото изображение логотип презентация картинка рисунок скачать версия'.split())
 FORMAT_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
-CANDIDATES_PER_ENGINE = 24
+CANDIDATES_PER_ENGINE = 32
 CANDIDATE_BATCH = 6
 CACHE_VERIFIER = 1
 EVIDENCE_MAX_AGE = 7 * 24 * 60 * 60
@@ -68,6 +70,7 @@ class AuditWeb:
         self.order = deque()
         self.size = 0
         self.blocked = {}
+        self.catalog_paused = {}
         self.lock = Lock()
 
     def __call__(self, url, deadline, limit):
@@ -100,7 +103,7 @@ def _terms(text: str) -> set[str]:
 
 def _meaningful(text: str) -> str:
     text = re.sub(r'https?://\S+', ' ', text).replace('_', ' ')
-    text = re.sub(r'\(\d+\)|\b\d{5,}\b', ' ', text)
+    text = re.sub(r'\(\d+\)', ' ', text)
     return ' '.join(text.split())[:100] if _terms(text) else ''
 
 
@@ -149,7 +152,7 @@ def _material(title: str, info: dict) -> dict:
 def _catalog_pages(client, deadline, term):
     return _pages(_query(client, deadline, {
         'generator': 'search', 'gsrsearch': term, 'gsrnamespace': 6, 'gsrlimit': 8,
-        'prop': 'imageinfo', 'iiprop': 'sha1|extmetadata|url|mime|size', 'iiurlwidth': 220,
+        'prop': 'imageinfo', 'iiprop': 'sha1|extmetadata|url|mime|size', 'iiurlwidth': 640,
     }))
 
 
@@ -219,12 +222,30 @@ def _metadata(asset, originals, executable, deadline, state, previews, read):
         _check_pages(asset, previews, addresses, state, read)
 
 
+def _indexed_source(media_url):
+    parsed = urlsplit(media_url)
+    path = unquote(parsed.path)
+    if parsed.hostname in web_images.STOCK_CDNS and web_images._stock_card(media_url):
+        # The media URL itself lets the verifier record which file was matched
+        # and whether the provider's corresponding card is available.
+        return media_url
+    if parsed.hostname == 'upload.wikimedia.org':
+        if match := re.match(r'^/wikipedia/commons/(?:thumb/)?[a-f]/[a-f0-9]{2}/([^/]+)', path):
+            return 'https://commons.wikimedia.org/wiki/File:' + quote(match[1])
+    if parsed.hostname == 'images.pexels.com':
+        if match := re.match(r'^/photos/(\d+)/', path):
+            return f'https://www.pexels.com/photo/{match[1]}/'
+    return None
+
+
 def _reverse(asset, search_image, previews, state, read, engine):
     started = monotonic()
     sha = asset['sha256']
     result = search_previews({sha: search_image}, provider=engine)[sha]
     links = license_links(result.matches)
-    state['attempts'].extend(attempt | {'seconds': round(monotonic() - started, 2)} for attempt in result.attempts)
+    state['attempts'].extend(attempt | {'seconds': round(monotonic() - started, 2),
+                                       'returned': len(result.matches), 'usable': len(links)}
+                             for attempt in result.attempts)
     state['engines'].append(result.status)
     if result.status == 'unavailable':
         state['gaps'].append(engine + '_unavailable')
@@ -244,8 +265,21 @@ def _reverse(asset, search_image, previews, state, read, engine):
                      {link['url']: [link['thumbnail']] for link in batch if link.get('thumbnail')},
                      deadline=stage_end)
         if _confirmed(state['materials']):
-            break
+            return
     state['labels'].extend(link['title'] for link in links[:8] if link.get('title'))
+    state['labels'].extend(link['description'] for link in links[:4] if link.get('description'))
+    known = {source_key(page['url']) for page in state['pages'] if page['status'] in {'checked', 'matched'}}
+    indexed = {}
+    for row in result.matches:
+        if (media := row.get('original_image')) and (source := _indexed_source(media)):
+            key = source_key(source)
+            if key not in known:
+                indexed.setdefault(key, source)
+    if indexed:
+        urls = list(indexed.values())[:CANDIDATE_BATCH]
+        state['candidates'].extend({'provider': NAMES[engine], 'url': url, 'title': 'Адрес из индекса изображений'}
+                                   for url in urls)
+        _check_pages(asset, previews, urls, state, read, deadline=monotonic() + 10)
 
 
 def _text_search(client, deadline, asset, previews, term, state):
@@ -257,16 +291,23 @@ def _text_search(client, deadline, asset, previews, term, state):
         if sha1 and sha1 == info.get('sha1'):
             match = (0, 'bytes', 'Совпадение SHA-1 извлечённого изображения')
         else:
-            url = info.get('url')
-            if not _http_url(url, host='upload.wikimedia.org'):
-                continue
-            try:
-                data = _read(client, url, None, deadline, web_images.MAX_DOWNLOAD)
-                sample = web_images._image(previews[asset['sha256']])['sample'] if asset['sha256'] in previews else None
-                match = web_images._match(asset, web_images._image(data), sample)
-            except NETWORK_ERRORS:
-                state['gaps'].append('commons_media_unavailable')
-                continue
+            match = None
+            for url in dict.fromkeys((info.get('thumburl'), info.get('url'))):
+                if not _http_url(url, host='upload.wikimedia.org') or monotonic() >= deadline:
+                    continue
+                try:
+                    picture = web_images._image(_read(client, url, None, deadline, web_images.MAX_DOWNLOAD))
+                    sample = web_images._image(previews[asset['sha256']])['sample'] if asset['sha256'] in previews else None
+                    match = web_images._match(asset, picture, sample)
+                except NETWORK_ERRORS:
+                    state['gaps'].append('commons_media_unavailable')
+                    continue
+                # The file API binds this thumbnail to the same Commons file
+                # and the local verifier still requires a strong image match.
+                if match and match[1] in CONFIRMED_MATCHES:
+                    break
+                if not match:
+                    break
             if not match or match[1] not in CONFIRMED_MATCHES:
                 continue
         _record_match(state['materials'], _material(page['title'], info) | {'match': match[2], 'match_kind': match[1]})
@@ -288,6 +329,7 @@ def _outcome(asset, state, intended_use, preview, status):
         'web_matches': list(state['web_matches'].values()), 'reverse_attempts': attempts,
         'diagnostics': {key: state[key] for key in (
             'pages', 'candidates', 'metadata', 'commons', 'text', 'queries', 'gaps', 'cache', 'seconds', 'resolution',
+            'blocking_gaps', 'catalogs', 'watermark',
         )} | {key: asset.get(key) for key in ('sha256', 'sha1', 'phash', 'width', 'height')},
     }
     choice = {'keep': 'Можно использовать', 'credit': 'Нужна подпись', 'restricted': 'Заменить',
@@ -308,7 +350,8 @@ def _state():
     return {'materials': [], 'labels': [], 'pages': [], 'web_matches': {}, 'candidates': [],
             'attempts': [], 'engines': [], 'metadata': {'status': 'not_started'},
             'commons': 'not_started', 'text': 'not_started', 'queries': [], 'gaps': [],
-            'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started'}
+            'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started',
+            'blocking_gaps': [], 'catalogs': [], 'watermark': []}
 
 
 def _search_variant(asset, originals, previews):
@@ -352,10 +395,81 @@ def _search_terms(client, asset, photos, state, terms, budget, limit):
             break
 
 
+def _search_catalogs(client, asset, photos, state, terms, read):
+    deadline = monotonic() + 14
+    query = next((term for value in terms if isinstance(value, str) and (term := _meaningful(value))), '')
+    if not query:
+        return
+    for name, search in catalog_adapters().items():
+        with read.lock:
+            paused = read.catalog_paused.get(name)
+        if paused and paused[0] > monotonic():
+            state['catalogs'].append({'provider': name, 'status': paused[1], 'searched': False})
+            continue
+        try:
+            leads = search(client, min(deadline, monotonic() + 6), query)
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            delay = retry_after(exc.response.headers.get('Retry-After', '')) or 60
+            with read.lock:
+                read.catalog_paused[name] = (monotonic() + delay, f'HTTP {status}')
+            state['catalogs'].append({'provider': name, 'status': f'HTTP {status}', 'searched': True})
+            continue
+        except NETWORK_ERRORS as exc:
+            state['catalogs'].append({'provider': name, 'status': type(exc).__name__, 'searched': True})
+            continue
+        state['catalogs'].append({'provider': name, 'status': 'checked', 'searched': True, 'candidates': len(leads)})
+        if leads:
+            state['candidates'].extend({'provider': name, 'url': lead['url'], 'title': lead['title']} for lead in leads)
+            _check_pages(asset, photos, [lead['url'] for lead in leads], state, read, deadline=deadline)
+            if _confirmed(state['materials']):
+                state['resolution'] = name
+                return
+
+
+def _blocking_gaps(state):
+    gaps = state['gaps']
+    blocked = []
+    pages = [page for page in state['pages'] if not page.get('shared_reference')]
+    complete_pages = [page for page in pages if page['status'] in {'checked', 'matched'}]
+    verified = [link for link in state['web_matches'].values() if link.get('match_kind') in CONFIRMED_MATCHES]
+    for page in pages:
+        host = urlsplit(page['url']).hostname or ''
+        high_priority = host in web_images.BACKIEE_HOSTS or host in web_images.STOCK_PAGES or any(
+            host == site or host.endswith('.' + site) for site in LICENSE_SITES
+        )
+        if page['status'] in {'unavailable', 'incomplete'} and high_priority:
+            blocked.append('priority_source_unavailable')
+            break
+    if any(page.get('source_failures') and any(link.get('checked_url') == page['url'] for link in verified)
+           for page in state['pages']):
+        blocked.append('original_source_unavailable')
+    if any(link.get('terms_failed') for link in verified):
+        blocked.append('licence_terms_incomplete')
+    covered_by_catalog = state['text'] == 'checked' and any(row['status'] == 'checked' for row in state['catalogs'])
+    if state['engines'] and not any(result != 'unavailable' for result in state['engines']):
+        if not covered_by_catalog and not verified:
+            blocked.append('reverse_search_unavailable')
+    elif state['engines'] and 'unavailable' in state['engines'] and not verified and not complete_pages and not covered_by_catalog:
+        blocked.append('reverse_candidates_unverified')
+    if any(gap.endswith(('_candidate_budget', '_candidate_limit')) for gap in gaps) and not verified:
+        blocked.append('candidate_budget')
+    if any(gap in gaps for gap in ('reverse_image_unavailable', 'linked_source_limit')):
+        blocked.extend(gap for gap in ('reverse_image_unavailable', 'linked_source_limit') if gap in gaps)
+    if not complete_pages and not state['engines'] and state['commons'] != 'checked':
+        blocked.append('originals_not_checked')
+    if not complete_pages and not state['engines'] and not covered_by_catalog and any(
+        page.get('shared_reference') and page['status'] in {'unavailable', 'incomplete'} for page in state['pages']
+    ):
+        blocked.append('provided_sources_incomplete')
+    return blocked
+
+
 def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled: bool,
                   previews: dict[str, bytes] | None = None, *, report_previews: dict[str, bytes] | None = None,
-                  reference: tuple[str, list[str]] | None = None, original_images=None, use_cache=True) -> dict:
-    assets = _assets(extraction)
+                  reference: tuple[str, list[str]] | None = None, original_images=None, use_cache=True,
+                  image_id: str | None = None, image_reference: str | None = None) -> dict:
+    assets = [asset for asset in _assets(extraction) if image_id is None or asset['id'] == image_id]
     if not assets:
         return {'status': 'no_images', 'total': 0, 'checked': 0, 'items': []}
     photos = report_previews or previews or {}
@@ -367,14 +481,21 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
 
     read = AuditWeb()
     urls = [*extraction.get('links', []), *(reference[1] if reference else [])]
+    if image_reference:
+        urls.insert(0, image_reference)
     linked, findings = web_images.compare_links(assets, urls, photos, read=read)
     if reference:
         linked['reference'] = reference[0]
     for sha, state in states.items():
-        state['pages'].extend(linked['pages'])
+        found = findings.get(sha, {})
+        matched_pages = {link.get('checked_url') for link in found.get('links', [])}
+        state['pages'].extend(
+            page if (len(assets) == 1 and image_id is None) or page['url'] in matched_pages or
+            (image_reference and source_key(page['url']) == source_key(image_reference))
+            else page | {'shared_reference': True} for page in linked['pages']
+        )
         if linked.get('omitted'):
             state['gaps'].append('linked_source_limit')
-        found = findings.get(sha, {})
         for material in found.get('materials', []):
             _record_match(state['materials'], material)
         state['web_matches'].update((link['url'], link) for link in found.get('links', []))
@@ -415,14 +536,14 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 if _confirmed(state['materials']):
                     state['resolution'] = 'commons'
                     return
+                variant = None
                 if previews is not None:
                     variant = _search_variant(asset, originals, previews)
                     if variant:
-                        for engine in ('yandex', 'lens'):
-                            _reverse(asset, variant, photos, state, read, engine)
-                            if _confirmed(state['materials']):
-                                state['resolution'] = engine
-                                return
+                        _reverse(asset, variant, photos, state, read, 'yandex')
+                        if _confirmed(state['materials']):
+                            state['resolution'] = 'yandex'
+                            return
                     else:
                         state['gaps'].append('reverse_image_unavailable')
                 terms = (asset['description'], asset['metadata_hint'], *state['labels'],
@@ -430,6 +551,15 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 _search_terms(client, asset, photos, state, terms, 22, 4)
                 if _confirmed(state['materials']):
                     state['resolution'] = 'text'
+                    return
+                state['watermark'] = watermark_hints(originals.get(sha) or photos.get(sha))
+                _search_catalogs(client, asset, photos, state, (*state['watermark'], *terms), read)
+                if _confirmed(state['materials']):
+                    return
+                if previews is not None and variant:
+                    _reverse(asset, variant, photos, state, read, 'lens')
+                    if _confirmed(state['materials']):
+                        state['resolution'] = 'lens'
             finally:
                 state['seconds'] = round(monotonic() - started, 2)
 
@@ -441,7 +571,8 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 planning = plan_image_searches([
                     {'id': asset['id'], 'name': asset['name'], 'context': asset['search_context'][:360],
                      'description': asset['description'] or asset['metadata_hint'],
-                     'visual_hint': next(iter(states[asset['sha256']]['labels']), '')}
+                     'source_titles': states[asset['sha256']]['labels'][:8],
+                     'watermark': states[asset['sha256']]['watermark']}
                     for asset in remaining[:12]
                 ], intended_use)
             except NETWORK_ERRORS:
@@ -449,13 +580,19 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
 
             def supplemental(asset):
                 state = states[asset['sha256']]
-                query = planning['queries'].get(asset['id'], {}).get('source')
-                if query and all(_meaningful(query).casefold() != row['query'].casefold() for row in state['queries']):
-                    started = monotonic()
-                    _search_terms(client, asset, photos, state, (query,), 8, 1)
-                    state['seconds'] += round(monotonic() - started, 2)
-                    if _confirmed(state['materials']):
-                        state['resolution'] = 'ai_query'
+                planned = planning['queries'].get(asset['id'], {})
+                tried = {row['query'].casefold() for row in state['queries']}
+                queries = [query for query in planned.get('terms', [planned.get('source')])
+                           if isinstance(query, str) and _meaningful(query).casefold() not in tried]
+                if not queries:
+                    return
+                started = monotonic()
+                _search_terms(client, asset, photos, state, queries, 14, 3)
+                if not _confirmed(state['materials']):
+                    _search_catalogs(client, asset, photos, state, queries, read)
+                state['seconds'] += round(monotonic() - started, 2)
+                if _confirmed(state['materials']):
+                    state['resolution'] = 'ai_query'
 
             list(pool.map(supplemental, remaining))
 
@@ -471,14 +608,15 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
             status = 'completed'
             if state['resolution'] != 'cache':
                 _remember_evidence(sha, state['materials'])
-        elif state['gaps']:
-            status = 'partial' if state['commons'] == 'checked' or 'found' in state['engines'] else 'failed'
-            if state['engines'] and all(result == 'unavailable' for result in state['engines']):
-                status = 'failed'
-        elif state['commons'] == 'checked' or state['pages']:
-            status = 'completed'
         else:
-            status = 'failed'
+            state['resolution'] = 'not_resolved'
+            state['blocking_gaps'] = _blocking_gaps(state)
+            if not state['blocking_gaps']:
+                status = 'completed'
+            elif 'reverse_search_unavailable' in state['blocking_gaps']:
+                status = 'failed'
+            else:
+                status = 'partial' if state['commons'] == 'checked' or 'found' in state['engines'] else 'failed'
         if status != 'completed' or not _confirmed(state['materials']):
             exact = [item for item in state['materials']
                      if item['match_kind'] in CONFIRMED_MATCHES and item['license'].get('kind')]

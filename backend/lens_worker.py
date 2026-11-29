@@ -2,7 +2,10 @@
 
 import json
 import os
+import re
 import sys
+from contextlib import contextmanager
+from importlib.metadata import version
 from pathlib import Path
 from time import monotonic
 from urllib.parse import urlsplit
@@ -10,65 +13,110 @@ from urllib.parse import urlsplit
 
 def _is_publisher_link(url):
     try:
-        host = urlsplit(url or '').hostname
+        parsed = urlsplit(url or '')
+        host = parsed.hostname
     except ValueError:
         return False
-    return bool(host and host != 'ai.google' and not host.endswith('.ai.google'))
+    return bool(parsed.scheme in {'http', 'https'} and host and not parsed.username
+                and (parsed.path.strip('/') or parsed.query)
+                and not re.search(r'(?:^|\.)(?:ai\.google|google\.(?:com|[a-z]{2}(?:\.[a-z]{2})?)|gstatic\.com)$', host))
 
 
 def _wait_for_publisher_matches(page, timeout_ms, poll_interval_ms, parse_html):
     deadline = monotonic() + timeout_ms / 1000
+    found = {}
+    changed = monotonic()
+    knowledge_graph = None
     while True:
-        matches, knowledge_graph = parse_html(page.content())
+        matches, graph = parse_html(page.content())
+        knowledge_graph = graph or knowledge_graph
+        for match in matches:
+            if match.link not in found:
+                found[match.link] = match
+                changed = monotonic()
         remaining_ms = (deadline - monotonic()) * 1000
-        if matches or remaining_ms <= 0:
-            return matches, knowledge_graph
+        if remaining_ms <= 0 or len(found) >= 40 or (len(found) >= 3 and monotonic() - changed >= 2):
+            return list(found.values())[:40], knowledge_graph
         page.wait_for_timeout(min(poll_interval_ms, remaining_ms))
 
 
 def search(path):
     try:
-        from google_lens_pro import LensConfig, LensRateLimitError, LensScraper
+        from google_lens_pro import LensConfig, LensNetworkError, LensParseError, LensRateLimitError, LensScraper
         from google_lens_pro.config import UPLOAD_POLL_INTERVAL_MS
         from google_lens_pro.parser import LensParser
     except ImportError:
         return {'status': 'missing_dependency'}
 
-    class PublisherParser(LensParser):
-        skipped_service_links = False
+    details = {'sdk': version('google-lens-pro')}
+    # The parent terminates the whole invocation at its configured time limit.
+    budget = min(90, max(20, int(os.environ.get('TRACEMUSE_LENS_BUDGET', '45'))))
+    deadline = monotonic() + budget - 3
+    saw_empty = False
+    discarded = set()
 
-        @classmethod
-        def _dedupe_by_link(cls, matches):
-            # Filter each strategy before the SDK decides it has found source
-            # cards. A service link in the embedded data can arrive before them.
-            publishers = [match for match in matches if _is_publisher_link(match.link)]
-            cls.skipped_service_links |= len(publishers) != len(matches)
-            return super()._dedupe_by_link(publishers)
+    def parse_publisher_cards(html):
+        nonlocal saw_empty
+        LensParser.check_html(html)
+        # The SDK normally stops at the first strategy with any result. Read all
+        # three strategies so a partial payload cannot hide rendered cards.
+        found = {}
+        for extract in (LensParser.extract_from_dom_cards, LensParser.extract_from_af_init,
+                        LensParser.extract_from_raw_html_regex):
+            for card in extract(html):
+                if _is_publisher_link(card.link) and card.title.strip() and card.thumbnail:
+                    found.setdefault(card.link, card)
+                else:
+                    if len(discarded) < 200:
+                        discarded.add(card.link)
+        saw_empty |= bool(re.search(r'>\s*(?:No (?:visual )?matches found|No results found|'
+                                    r'Ничего не найдено|Совпадений не найдено)\s*[.!]?\s*<', html, flags=re.I))
+        return list(found.values()), LensParser.extract_knowledge_graph(html)
 
     class PublisherLensScraper(LensScraper):
+        @contextmanager
+        def _browser_page(self):
+            with super()._browser_page() as page:
+                browser = page.context.browser
+                if browser is not None:
+                    details['browser'] = browser.version
+                yield page
+
         @staticmethod
         def _wait_for_matches(page, timeout_ms):
-            return _wait_for_publisher_matches(page, timeout_ms, UPLOAD_POLL_INTERVAL_MS, PublisherParser.parse_html)
+            # The SDK's default DOM render timeout is shorter than the time
+            # some uploads need. Use the remainder of the shared budget.
+            remaining_ms = max(0, (deadline - monotonic()) * 1000)
+            return _wait_for_publisher_matches(page, remaining_ms, UPLOAD_POLL_INTERVAL_MS, parse_publisher_cards)
 
     browser = os.environ.get('TRACEMUSE_LENS_BROWSER')
-    config = LensConfig(use_saved_session=False, headless=True, timeout=8, executable_path=browser)
+    config = LensConfig(use_saved_session=False, headless=True, timeout=max(8, min(18, budget // 3)),
+                        executable_path=browser)
     try:
         result = PublisherLensScraper(config=config).search_file(path)
     except LensRateLimitError as exc:
-        return {'status': 'captcha' if 'captcha' in str(exc).lower() else 'rate_limited'}
+        message = str(exc).lower()
+        status = 'captcha' if any(word in message for word in ('captcha', 'unusual traffic', '/sorry/')) else 'rate_limited'
     except Exception as exc:
         message = str(exc).lower()
         if 'captcha' in message or '/sorry/' in message or 'unusual traffic' in message:
-            return {'status': 'captcha'}
-        if 'err_cert_' in message or 'certificate_verify_failed' in message:
-            return {'status': 'certificate_error'}
-        if 'executable doesn\'t exist' in message or 'install chromium' in message or 'playwright install' in message:
-            return {'status': 'not_configured'}
-        return {'status': 'unavailable'}
-    matches = [{'title': item.title, 'url': item.link, 'thumbnail': item.thumbnail}
-               for item in result.visual_matches[:40]]
-    status = 'found' if matches else 'no_usable_results' if PublisherParser.skipped_service_links else 'no_results'
-    return {'status': status, 'matches': matches}
+            status = 'captcha'
+        elif 'err_cert_' in message or 'certificate_verify_failed' in message:
+            status = 'certificate_error'
+        elif 'executable doesn\'t exist' in message or 'install chromium' in message or 'playwright install' in message:
+            status = 'not_configured'
+        elif isinstance(exc, LensNetworkError) or 'err_connection_' in message or 'timeout' in message:
+            status = 'network_error'
+        elif isinstance(exc, LensParseError):
+            status = 'parser_incompatible'
+        else:
+            status = 'unavailable'
+    else:
+        matches = [{'title': item.title, 'url': item.link, 'thumbnail': item.thumbnail}
+                   for item in result.visual_matches[:40]]
+        status = 'found' if matches else 'no_results' if saw_empty else 'parser_incompatible'
+        return {'status': status, 'matches': matches, 'details': {**details, 'discarded': len(discarded)}}
+    return {'status': status, 'details': details}
 
 
 if __name__ == '__main__':

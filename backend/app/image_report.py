@@ -10,6 +10,7 @@ from .reverse_search import source_url
 class ImageCard(TypedDict):
     status: Literal['keep', 'credit', 'restricted', 'not_found', 'failed']
     locations: list[str]
+    id: NotRequired[str]
     image: str | None
     source_name: NotRequired[str]
     source_url: NotRequired[str]
@@ -39,6 +40,8 @@ def image_cards(review: dict) -> list[ImageCard]:
             'status': 'not_found', 'locations': [value for value in locations if value],
             'image': item.get('original_preview'),
         }
+        if item.get('id'):
+            card['id'] = item['id']
         rights = item.get('rights') or {}
         source = item.get('source') or {}
         licence = source.get('license') or {}

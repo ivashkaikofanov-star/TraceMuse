@@ -58,6 +58,7 @@ interface EvidenceSection {
 }
 
 export interface ImageCard {
+  id?: string
   status: 'keep' | 'credit' | 'restricted' | 'not_found' | 'failed'
   locations: string[]
   image: string | null
@@ -82,6 +83,7 @@ export interface Audit extends AuditSummary {
     sources?: EvidenceSection & { items: Source[] }
     legal?: EvidenceSection & { items: Registry[] }
     ai?: EvidenceSection & { summary?: string, observations?: unknown[] }
+    options?: AuditOptions
     image_review?: ImageReview
     assessment?: { level: string, reason: string, recommendations: string[], limitations: string[], confidence?: string, risks?: unknown[] }
     [key: string]: unknown

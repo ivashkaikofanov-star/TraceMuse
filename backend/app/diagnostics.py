@@ -81,14 +81,20 @@ def search_checks() -> list[dict]:
     def reverse(provider):
         result = search_previews({digest: sample}, provider=provider)[digest]
         attempt = result.attempts[-1]
-        return attempt['status'], attempt.get('message') or f'Страниц найдено: {len(result.matches)}.'
+        return attempt['status'], attempt.get('message') or f'Страниц найдено: {len(result.matches)}.', attempt.get('details')
 
     checks = {'Яндекс.Картинки': lambda: reverse('yandex'), 'Google Lens': lambda: reverse('lens'),
               'Wikimedia Commons': _commons, 'ExifTool': _exiftool, 'Загрузка публичных страниц': _public_page}
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {name: pool.submit(check) for name, check in checks.items()}
-        return [{'name': name, 'status': status, 'message': message}
-                for name, task in futures.items() for status, message in [task.result()]]
+        results = []
+        for name, future in futures.items():
+            status, message, *details = future.result()
+            check = {'name': name, 'status': status, 'message': message}
+            if details and details[0]:
+                check['details'] = details[0]
+            results.append(check)
+        return results
 
 
 def _audit_summary(audit):
@@ -106,13 +112,15 @@ def _audit_summary(audit):
             'rights': (item.get('rights') or {}).get('category'), 'source_host': host(item.get('source_url')),
             'matches': [{'host': host(link.get('url')), 'match': link.get('match_kind'),
                          'terms_failed': bool(link.get('terms_failed'))} for link in item.get('web_matches', [])],
-            'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message')}
+            'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message', 'returned', 'usable', 'details')}
                         for row in item.get('reverse_attempts', [])],
             'pages': [{'host': host(page.get('url')), 'status': page.get('status'), 'reason': page.get('reason')}
                       for page in data.get('pages', [])],
             'candidates': len(data.get('candidates', [])), 'commons': data.get('commons'),
             'text': data.get('text'), 'gaps': data.get('gaps'), 'resolution': data.get('resolution'),
             'metadata': (data.get('metadata') or {}).get('status'),
+            'blocking_gaps': data.get('blocking_gaps'), 'catalogs': data.get('catalogs'),
+            'watermark': data.get('watermark'), 'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
         })
     return {'available': True, 'options': result.get('options', {}), 'images': items}
 
@@ -144,11 +152,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--audit-id', type=int, default=24)
     parser.add_argument('--live', action='store_true')
+    parser.add_argument('--ai-search', action='store_true')
     parser.add_argument('--presentation', type=Path)
     parser.add_argument('--reference', type=Path)
     parser.add_argument('--pdf', type=Path)
     args = parser.parse_args()
-    if args.presentation and not args.live or (args.reference or args.pdf) and not args.presentation:
+    if args.presentation and not args.live or (args.reference or args.pdf or args.ai_search) and not args.presentation:
         parser.error('--presentation requires --live, --reference and --pdf require --presentation')
     init_db()
     migrate_legacy_profile()
@@ -180,7 +189,7 @@ def main():
             with args.reference.open('rb') as file:
                 reference = ('reference.pptx', presentation_links(file))
         with args.presentation.open('rb') as file:
-            row = run_audit(file, args.presentation.name, True, False, 'commercial',
+            row = run_audit(file, args.presentation.name, True, args.ai_search, 'commercial',
                             reference=reference, use_cache=False)
         audit = get_audit(row['id'], diagnostic=True)
         report['new_audit'] = _audit_summary(audit)

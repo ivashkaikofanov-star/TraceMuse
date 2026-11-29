@@ -13,6 +13,7 @@ from .config import settings
 from .db import connect, database_path
 from .deepseek import analyze
 from .rights import review_images
+from .reverse_search import source_url
 from .evidence import check_legal, search_sources
 from .extraction import ExtractionError, OriginalImages, extract
 from .image_report import public_image_review
@@ -216,7 +217,7 @@ def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) 
     limitations = [
         'Правовой статус, применимость ограничений и необходимость маркировки оцениваются по конкретному контексту.',
         'Метаданные и каталожные совпадения требуют подтверждения происхождения и полномочий правообладателя.',
-        'Поиск охватывает доступные индексы и поддерживаемые ссылки. OCR не выполняется.',
+        'Поиск охватывает доступные индексы и публичные ссылки. Для водяных знаков можно использовать локальный OCR.',
     ]
     if extraction.get('warnings'):
         limitations.append('Извлечение выполнено с замечаниями. Подробности есть в блоке извлечения.')
@@ -299,6 +300,72 @@ def original(audit_id: int):
                 raise AuditUnavailable('Исходный файл отсутствует в локальном хранилище.') from exc
         snapshot.seek(0)
         yield snapshot, row['filename']
+
+
+def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url: str | None = None) -> dict:
+    audit = get_audit(audit_id, diagnostic=True)
+    if audit is None:
+        raise KeyError(audit_id)
+    result = audit['result']
+    review = result.get('image_review') or {}
+    previous = next((item for item in review.get('items', []) if item.get('id') == image_id), None)
+    if previous is None:
+        raise KeyError(image_id)
+    if previous.get('source'):
+        raise AuditUnavailable('Для этого изображения уже подтверждён источник.')
+
+    reference = None
+    image_reference = None
+    if reference_url:
+        image_reference = source_url(reference_url)
+        if not image_reference:
+            raise ExtractionError('Укажите публичную HTTP или HTTPS ссылку на страницу изображения.')
+    elif linked := review.get('linked_check'):
+        urls = [page['url'] for page in linked.get('pages', []) if page.get('url')]
+        if urls:
+            reference = (linked.get('reference') or 'Ссылки исходной проверки', urls)
+
+    with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
+        path = Path(directory) / 'original'
+        with original(audit_id) as (stream, filename), path.open('wb') as copy:
+            shutil.copyfileobj(stream, copy, CHUNK_SIZE)
+        previews = {}
+        originals = OriginalImages()
+        extracted = extract(path, filename, previews=previews, original_images=originals)
+    options = result.get('options') or {}
+    attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
+                             bool(options.get('ai_analysis')), previews, report_previews=previews,
+                             reference=reference, original_images=originals, use_cache=use_cache,
+                             image_id=image_id, image_reference=image_reference)
+    if not attempts.get('items'):
+        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+    updated = attempts['items'][0]
+    previous_hash = (previous.get('diagnostics') or {}).get('sha256')
+    if previous_hash and previous_hash != updated['diagnostics']['sha256']:
+        raise AuditUnavailable('Изображение в исходном файле изменилось. Создайте новую проверку.')
+
+    with connect() as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        row = conn.execute('SELECT * FROM audits WHERE id = ?', (audit_id,)).fetchone()
+        if row is None:
+            raise KeyError(audit_id)
+        current = row_result(row)
+        review = current['image_review']
+        items = review['items']
+        for index, item in enumerate(items):
+            if item.get('id') != image_id:
+                continue
+            if item != previous:
+                raise AuditUnavailable('Результат этой фотографии уже обновлён. Откройте текущий отчёт.')
+            items[index] = updated
+            break
+        else:
+            raise KeyError(image_id)
+        review['checked'] = sum(item.get('search_status') not in {'disabled', 'not_started'} for item in items)
+        review['status'] = 'complete' if all(item.get('search_status') == 'completed' for item in items) else 'partial'
+        conn.execute('UPDATE audits SET result_json = ? WHERE id = ?',
+                     (json.dumps(current, ensure_ascii=False, allow_nan=False), audit_id))
+    return get_audit(audit_id)
 
 
 def delete_audit(audit_id: int) -> bool:

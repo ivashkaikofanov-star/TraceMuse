@@ -263,3 +263,44 @@ def test_gzip_is_decompressed_with_an_output_limit():
     assert response[1] == b'x' * 400
     with pytest.raises(FetchError, match='размер'):
         public_web._response(200, {'content-encoding': 'gzip'}, [data], monotonic() + 5, 100)
+
+
+def test_source_chain_follows_reprint_and_canonical_with_cycle(tmp_path, monkeypatch):
+    _, path = raster(tmp_path)
+    previews = {}
+    ex = extract(path, path.name, previews=previews)
+    photo = 'https://archive.example.org/coast.jpg'
+    copy = 'https://journal.example.org/reprint'
+    intermediary = 'https://journal.example.org/credit'
+    original = 'https://archive.example.org/original'
+    html = '<script type="application/ld+json">' + json.dumps({
+        '@type': 'ImageObject', 'contentUrl': photo, 'license': 'https://creativecommons.org/publicdomain/zero/1.0/',
+        'creator': {'name': 'Archive'}, 'isBasedOn': copy,
+    }) + '</script>'
+    install_pages(monkeypatch, {
+        copy: ('text/html', f'<img src="{photo}"><a href="/credit">Original image</a>'.encode()),
+        intermediary: ('text/html', f'<link rel="canonical" href="{original}">'.encode()),
+        original: ('text/html', html.encode()), photo: ('image/jpeg', path.read_bytes()),
+    })
+    item, = rights.review_images(ex, 'commercial', True, False, report_previews=previews,
+                                 reference=('known copy', [copy]), use_cache=False)['items']
+    assert item['source_url'] == original
+    assert item['rights']['category'] == 'cc0'
+
+
+def test_openverse_only_supplies_a_candidate_needing_image_verification(tmp_path, monkeypatch):
+    _, path = raster(tmp_path)
+    previews = {}
+    ex = extract(path, 'Alpine valley photo.jpg', previews=previews)
+    photo = 'https://archive.example.org/photo.jpg'
+    original = 'https://archive.example.org/photo-record'
+    install_pages(monkeypatch, {
+        original: ('text/html', f'<img src="{photo}">'.encode()), photo: ('image/jpeg', path.read_bytes()),
+    })
+    monkeypatch.setattr(rights, 'catalog_adapters', lambda: {
+        'Openverse': lambda *_: [{'url': original, 'title': 'Alpine valley', 'license': 'cc0'}],
+    })
+    item, = rights.review_images(ex, 'commercial', True, False, report_previews=previews, use_cache=False)['items']
+    assert item['diagnostics']['catalogs'][0]['candidates'] == 1
+    assert item['source'] is None
+    assert item['rights']['category'] == 'unknown'
