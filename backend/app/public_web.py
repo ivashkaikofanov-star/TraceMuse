@@ -28,6 +28,7 @@ PROXY_HOSTS = frozenset({
     'istockphoto.com', 'www.istockphoto.com', 'media.istockphoto.com',
     'gettyimages.com', 'www.gettyimages.com', 'media.gettyimages.com',
     'stock.adobe.com', 'as1.ftcdn.net', 'as2.ftcdn.net',
+    'www.artic.edu', 'openaccess-cdn.clevelandart.org', 'cdn.pixabay.com',
 })
 REDIRECTS = {301, 302, 303, 307, 308}
 HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'gzip, identity'}

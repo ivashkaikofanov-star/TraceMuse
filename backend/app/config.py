@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     web_read_timeout: float = Field(8, ge=1, le=30)
     lens_timeout_seconds: int = Field(45, ge=20, le=90)
     openverse_search: bool = True
+    museum_search: bool = True
+    searxng_url: str = ""
     tesseract_path: str = ""
     ocr_timeout_seconds: float = Field(6, ge=2, le=20)
     bright_data_proxy_user: str = ""
@@ -31,6 +33,9 @@ class Settings(BaseSettings):
     bright_data_ca_file: str = ""
     exiftool_path: str = ""
     pixabay_api_key: SecretStr = SecretStr("")
+    pexels_api_key: SecretStr = SecretStr("")
+    adobe_stock_api_key: SecretStr = SecretStr("")
+    adobe_stock_visual_search: bool = False
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_model: str = "deepseek-flash"
     legal_snapshot_path: str = ""

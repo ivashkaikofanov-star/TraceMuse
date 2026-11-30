@@ -18,6 +18,7 @@ from PIL import Image
 
 from . import commons, web_images
 from .catalog_search import catalog_adapters
+from .config import settings
 from .db import connect
 from .deepseek import plan_image_searches
 from .evidence import HTTP_HEADERS, _pages, _plain, _query, _read
@@ -27,6 +28,7 @@ from .photo_license import CONFIRMED_MATCHES, commercial_conditions, photo_credi
 from .reverse_search import NAMES, LICENSE_SITES, license_links, search_previews, source_key, source_url
 from .visual_match import normalized
 from .stock_sources import card_from_clue
+from .stock_api import adobe_stock
 from .watermark import clue_hints, recognize_watermark
 
 NETWORK_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError)
@@ -68,8 +70,9 @@ def _remember_evidence(sha, materials):
 class AuditWeb:
     """Reuse a bounded set of successful page and media reads in one audit."""
 
-    def __init__(self):
+    def __init__(self, *, use_cache=True):
         self.entries = {}
+        self.use_cache = use_cache
         self.order = deque()
         self.size = 0
         self.blocked = {}
@@ -417,12 +420,74 @@ def _search_terms(client, asset, photos, state, terms, budget, limit):
             break
 
 
+def _verify_catalog_material(asset, photos, state, material, deadline, read):
+    url = material['media_url']
+    page = {'url': material['url'], 'status': 'unavailable', 'reason': '', 'media_checked': 0, 'via': 'catalog_api'}
+    state['pages'].append(page)
+    try:
+        media = read(url, deadline, web_images.MAX_DOWNLOAD)
+        expected, actual = urlsplit(url), urlsplit(media.url)
+        if (expected.hostname, expected.path) != (actual.hostname, actual.path) or actual.scheme != 'https':
+            raise FetchError('адрес каталожного превью изменился при переадресации')
+        picture = web_images._image(media.data)
+        match = web_images._match(asset, picture, None)
+        if not match:
+            match = web_images._match(asset, picture, *web_images.source_visual(asset, photos))
+    except NETWORK_ERRORS as exc:
+        page['reason'] = web_images._check_error(exc)
+        if isinstance(exc, FetchError) and exc.transport:
+            page['transport'] = exc.transport
+        return False
+    page.update(status='checked', media_checked=1)
+    if not match:
+        return False
+    _, kind, description = match
+    findings = {'url': material['url'], 'title': material['title'], 'match_kind': kind, 'match': description,
+                'verification': 'verified' if kind in CONFIRMED_MATCHES else 'possible'}
+    state['web_matches'][material['url']] = findings
+    if kind not in CONFIRMED_MATCHES:
+        return False
+    page['status'] = 'matched'
+    _record_match(state['materials'], material | {'match_kind': kind, 'match': description})
+    return True
+
+
+def _verify_catalog_leads(asset, photos, state, leads, row, deadline, read):
+    name = row['provider']
+    state['candidates'].extend({'provider': name, 'url': lead['url'], 'title': lead['title']} for lead in leads)
+    pages = []
+    for lead in leads:
+        if material := lead.get('official_material'):
+            row['verified_matches'] += _verify_catalog_material(asset, photos, state, material, deadline, read)
+        else:
+            pages.append(lead['url'])
+    if pages:
+        _check_pages(asset, photos, pages, state, read, deadline=deadline)
+
+
+def _catalog_error(exc, name, read):
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        if status in {401, 403, 429, 502, 503, 504}:
+            delay = retry_after(exc.response.headers.get('Retry-After', '')) or 60
+            with read.lock:
+                read.catalog_paused[name] = (monotonic() + delay, f'HTTP {status}')
+        return f'HTTP {status}'
+    return type(exc).__name__
+
+
 def _search_catalogs(client, asset, photos, state, terms, read):
     deadline = monotonic() + 14
     query = next((term for value in terms if isinstance(value, str) and (term := _meaningful(value))), '')
     if not query:
         return
     for name, search in catalog_adapters().items():
+        if monotonic() >= deadline:
+            state['catalogs'].append({'provider': name, 'status': 'budget_exhausted', 'searched': False})
+            continue
+        if name == 'Pixabay API' and not read.use_cache:
+            state['catalogs'].append({'provider': name, 'status': 'provider_cache_required', 'searched': False})
+            continue
         with read.lock:
             paused = read.catalog_paused.get(name)
         if paused and paused[0] > monotonic():
@@ -430,23 +495,46 @@ def _search_catalogs(client, asset, photos, state, terms, read):
             continue
         try:
             leads = search(client, min(deadline, monotonic() + 6), query)
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            delay = retry_after(exc.response.headers.get('Retry-After', '')) or 60
-            with read.lock:
-                read.catalog_paused[name] = (monotonic() + delay, f'HTTP {status}')
-            state['catalogs'].append({'provider': name, 'status': f'HTTP {status}', 'searched': True})
-            continue
         except NETWORK_ERRORS as exc:
-            state['catalogs'].append({'provider': name, 'status': type(exc).__name__, 'searched': True})
+            state['catalogs'].append({'provider': name, 'status': _catalog_error(exc, name, read),
+                                      'searched': True, 'query': query})
             continue
-        state['catalogs'].append({'provider': name, 'status': 'checked', 'searched': True, 'candidates': len(leads)})
+        row = {'provider': name, 'status': 'checked', 'searched': True, 'query': query,
+               'candidates': len(leads), 'verified_matches': 0}
+        state['catalogs'].append(row)
         if leads:
-            state['candidates'].extend({'provider': name, 'url': lead['url'], 'title': lead['title']} for lead in leads)
-            _check_pages(asset, photos, [lead['url'] for lead in leads], state, read, deadline=deadline)
+            _verify_catalog_leads(asset, photos, state, leads, row, deadline, read)
             if _confirmed(state['materials']):
                 state['resolution'] = name
                 return
+
+
+def _adobe_visual(client, asset, photos, data, state, read):
+    name = 'Adobe Stock API'
+    if not settings.adobe_stock_visual_search or not settings.adobe_stock_api_key.get_secret_value():
+        return
+    row = {'provider': name, 'method': 'visual', 'searched': False, 'verified_matches': 0}
+    state['catalogs'].append(row)
+    with read.lock:
+        paused = read.catalog_paused.get(name)
+    if paused and paused[0] > monotonic():
+        row['status'] = paused[1]
+        return
+    deadline = monotonic() + 16
+    try:
+        if not data.startswith((b'\xff\xd8', b'\x89PNG')):
+            data = photos.get(asset['sha256'])
+            if not data:
+                row['status'] = 'unsupported_image'
+                return
+        row['searched'] = True
+        leads = adobe_stock(client, min(deadline, monotonic() + 9), image_data=data)
+        row.update(status='checked', candidates=len(leads))
+        _verify_catalog_leads(asset, photos, state, leads, row, deadline, read)
+        if _confirmed(state['materials']):
+            state['resolution'] = 'adobe_stock_visual'
+    except NETWORK_ERRORS as exc:
+        row['status'] = _catalog_error(exc, name, read)
 
 
 def _blocking_gaps(state):
@@ -533,7 +621,7 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                           else 'report_only' if sha in photos else 'missing',
             'original_available': sha in originals and asset.get('hash_origin') != 'pdf_export',
         }
-    read = AuditWeb()
+    read = AuditWeb(use_cache=use_cache)
     if image_reference and image_id:
         return _verify_source(assets[0], intended_use, photos, image_reference, read, states[assets[0]['sha256']])
     slides = extraction.get('link_slides', {})
@@ -622,6 +710,9 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 if _confirmed(state['materials']):
                     return
                 if previews is not None and variant:
+                    _adobe_visual(client, asset, photos, variant, state, read)
+                    if _confirmed(state['materials']):
+                        return
                     _reverse(asset, variant, photos, state, read, 'lens')
                     if _confirmed(state['materials']):
                         state['resolution'] = 'lens'

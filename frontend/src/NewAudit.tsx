@@ -32,12 +32,12 @@ export function AuditConsent({ value, onChange, disabled = false }: {
         reverse_search: event.target.checked,
       })} />
       <Globe2 size={18} />
-      <span><strong>Поиск источников онлайн</strong><small>TraceMuse сверяет ссылки и обращается к Wikimedia Commons.{provider?.configured && ` При включении анализа ИИ получатель текстового контекста: ${provider.label}.`}</small></span>
+      <span><strong>Поиск источников онлайн</strong><small>TraceMuse проверяет ссылки и отправляет поисковые фразы в Wikimedia Commons и подключённые каталоги.{provider?.configured && ` При включении анализа ИИ получатель текстового контекста: ${provider.label}.`}</small></span>
     </label>
     <label className="consent-choice">
       <input type="checkbox" checked={value.reverse_search ?? value.online_search} disabled={!value.online_search} onChange={event => onChange({ ...value, reverse_search: event.target.checked })} />
       <ScanLine size={18} />
-      <span><strong>Обратный поиск изображений</strong><small>Отправляет извлечённые изображения или их уменьшенные копии в Яндекс. Если Яндекс не поможет подтвердить условия, TraceMuse попробует Google Lens.</small>
+      <span><strong>Обратный поиск изображений</strong><small>Отправляет изображения или их уменьшенные копии в Яндекс, Google Lens и Adobe Stock при включённом поиске Adobe.</small>
       </span>
     </label>
     {provider?.configured && <label className="consent-choice">
