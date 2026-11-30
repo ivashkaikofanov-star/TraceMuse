@@ -1,6 +1,7 @@
 """Verify image matches and material-specific declarations on public websites."""
 
 import re
+from collections import defaultdict
 from html import unescape
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
@@ -22,7 +23,7 @@ from .reverse_search import source_key, source_url
 from .stock_sources import card_identity, media_identity
 from .visual_match import Geometry, normalized, same_crop
 
-MAX_LINKS = 18
+LINK_WORKERS = 6
 MAX_DOWNLOAD = 6_000_000
 MAX_PIXELS = 12_000_000
 BACKIEE_TERMS = 'https://backiee.com/terms-and-conditions'
@@ -485,66 +486,151 @@ def _inspect(target, deadline, read, hints, target_only=False):
     return candidates, check
 
 
-def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None, target_only=False):
-    """Verify files on arbitrary public hosts while retaining per-link diagnostics."""
+def _link_targets(urls, assets):
+    targets = {}
+    skipped = defaultdict(int)
+    received = 0
+    for row in urls:
+        received += 1
+        value = row.get('url') if isinstance(row, dict) else row
+        target = _target(value)
+        if not target:
+            skipped['unsupported_url'] += 1
+            continue
+        key = source_key(target)
+        if key in targets:
+            skipped['duplicate'] += 1
+            entry = targets[key]
+            if target.startswith('https://') and entry['url'].startswith('http://'):
+                entry['url'] = target
+        else:
+            entry = targets[key] = {'url': target, 'slides': set()}
+        if isinstance(row, dict):
+            entry['slides'].update(row.get('slides', ()))
+    scoped = any(asset.get('slides') for asset in assets)
+    targets = sorted(targets.values(), key=lambda entry: (
+        not (card_identity(entry['url']) or urlsplit(entry['url']).path.startswith('/wiki/File:')),
+        not entry['slides'],
+    ))
+    if not scoped:
+        for entry in targets:
+            entry['slides'].clear()
+    return targets, received, dict(skipped)
+
+
+def _comparison_index(assets):
+    indexes = {field: defaultdict(set) for field in ('sha1', 'pixel_sha256', 'phash', 'slide')}
+    for asset in assets.values():
+        sha = asset['sha256']
+        for field in ('sha1', 'pixel_sha256'):
+            if value := asset.get(field):
+                indexes[field][value].add(sha)
+        if value := asset.get('phash'):
+            phash = int(value, 16)
+            # Up to eight changed bits leave at least one of these bands unchanged.
+            for shift in range(0, 64, 7):
+                indexes['phash'][shift, (phash >> shift) & 127].add(sha)
+        for slide in asset.get('slides', ()):
+            indexes['slide'][slide].add(sha)
+    return indexes
+
+
+def _comparison_targets(candidate, entry, assets, indexes):
+    if len(assets) <= 1:
+        return set(assets)
+    keys = {candidate['sha256']} & assets.keys()
+    if api_sha1 := candidate.get('api_sha1'):
+        return keys | indexes['sha1'][api_sha1]
+    if pixel_hash := candidate.get('pixels'):
+        keys.update(indexes['pixel_sha256'][pixel_hash])
+    if entry['slides']:
+        for slide in entry['slides']:
+            keys.update(indexes['slide'][slide])
+    elif len(assets) <= LINK_WORKERS:
+        keys.update(assets)
+    else:
+        for shift in range(0, 64, 7):
+            keys.update(indexes['phash'][shift, (candidate['phash'] >> shift) & 127])
+    return keys
+
+
+def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None, target_only=False,
+                  on_progress=None):
+    """Check bounded batches, with exact lookups across the audit and visual checks by slide."""
     read = read or fetch
-    unique = {}
-    for url in urls:
-        if target := _target(url):
-            unique.setdefault(source_key(target), target)
-    targets = list(unique.values())[:MAX_LINKS]
-    omitted = len(unique) - len(targets)
-    if not targets:
-        return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
+    targets, received, skipped = _link_targets(urls, assets)
+    eligible = len(targets)
+    assets = {asset['sha256']: asset for asset in assets}
+    indexes = _comparison_index(assets)
     image_hints = image_hints or {}
-    samples = {asset['sha256']: source_visual(asset, previews) for asset in assets}
-    deadline = min(deadline, monotonic() + 26) if deadline is not None else monotonic() + 35
-    fetch_deadline = min(deadline, monotonic() + 18)
-    by_image, checks = {}, []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_inspect, target, fetch_deadline, read, image_hints.get(target), target_only)
-                   for target in targets]
-        for future in futures:
-            candidates, check = future.result()
-            checks.append(check)
-            matches = False
-            api_match = False
-            for candidate in candidates:
-                for asset in assets:
-                    sha = asset['sha256']
-                    if result := _match(asset, candidate, *samples[sha]):
-                        matches = True
+    deadline = deadline if deadline is not None else monotonic() + 75
+    findings, checks = {}, []
+    policies, samples = {}, {}
+    totals = {'received': received, 'eligible': eligible, 'processed': 0, 'checked': 0,
+              'skipped': sum(skipped.values()), 'skip_reasons': skipped, 'pending': eligible}
+    if on_progress:
+        on_progress(dict(totals))
+    for start in range(0, eligible, LINK_WORKERS):
+        if monotonic() >= deadline:
+            break
+        batch = targets[start:start + LINK_WORKERS]
+        fetch_deadline = min(deadline, monotonic() + 18)
+        with ThreadPoolExecutor(max_workers=LINK_WORKERS) as pool:
+            futures = [pool.submit(_inspect, entry['url'], fetch_deadline, read,
+                                   image_hints.get(entry['url']), target_only) for entry in batch]
+            for entry, future in zip(batch, futures):
+                candidates, check = future.result()
+                checks.append(check)
+                if entry['slides']:
+                    check['slides'] = sorted(entry['slides'])
+                matched, api_match = set(), False
+                for candidate in candidates:
+                    for sha in sorted(_comparison_targets(candidate, entry, assets, indexes)):
+                        asset = assets[sha]
+                        if sha not in samples:
+                            samples[sha] = source_visual(asset, previews)
+                        match = _match(asset, candidate, *samples[sha])
+                        if not match:
+                            continue
+                        matched.add(asset.get('id') or sha)
                         api_match |= bool(candidate.get('api_sha1'))
-                        by_image.setdefault(sha, []).append((result, candidate, check['url']))
-            if matches and (check['status'] != 'incomplete' or api_match):
-                check['status'] = 'matched'
-    matches = {}
-    policies = {}
-    license_deadline = min(deadline, monotonic() + 10)
-    for sha, entries in by_image.items():
-        links, labels, materials = {}, [], []
-        for match, item, origin in sorted(entries, key=lambda entry: entry[0][0]):
-            key = (source_key(item['url']), item['sha256'], match)
-            if key not in policies:
-                policies[key] = _material(item, match, license_deadline, read)
-            evidence, material = policies[key]
-            evidence = evidence | {'checked_url': origin}
-            current = links.get(item['url'])
-            if not current or (material and not current.get('terms_url')):
-                links[item['url']] = evidence
-            if material:
-                materials.append(material)
-            if item.get('title'):
-                labels.append(item['title'])
-            if item.get('page_author'):
-                labels.append(item['page_author'])
-            for _, declaration in item.get('declarations', []):
-                labels.extend(filter(None, (_name(declaration.get(key)) for key in (
-                    'name', 'creator', 'copyrightHolder', 'creditText', 'identifier',
-                ))))
-            if not item.get('title') and urlsplit(item['url']).hostname in STOCK_CDNS:
-                labels.append(PurePosixPath(unquote(urlsplit(item['url']).path)).stem.split('_', 1)[0].replace('-', ' '))
-        matches[sha] = {'links': list(links.values())[:6], 'labels': labels[:6], 'materials': materials[:6]}
-    return {'checked': sum(check['status'] in {'checked', 'matched'} for check in checks),
-            'eligible': len(targets), 'matched': len(matches), 'pages': checks,
-            **({'omitted': omitted} if omitted else {})}, matches
+                        key = (source_key(candidate['url']), candidate['sha256'], match)
+                        if key not in policies:
+                            policies[key] = _material(candidate, match, deadline, read)
+                        evidence, material = policies[key]
+                        result = findings.setdefault(sha, {'links': {}, 'labels': [], 'materials': {}})
+                        evidence = evidence | {'checked_url': entry['url']}
+                        current = result['links'].get(candidate['url'])
+                        if not current or evidence.get('license_conflict') or (material and not current.get('terms_url')):
+                            result['links'][candidate['url']] = evidence
+                        if material:
+                            material_key = source_key(material['url'])
+                            if material_key not in result['materials'] or material.get('license_conflict'):
+                                result['materials'][material_key] = material
+                        if len(result['labels']) < 6:
+                            labels = [candidate.get('title'), candidate.get('page_author')]
+                            for _, declaration in candidate.get('declarations', []):
+                                labels.extend(_name(declaration.get(key)) for key in (
+                                    'name', 'creator', 'copyrightHolder', 'creditText', 'identifier'))
+                            if not candidate.get('title') and urlsplit(candidate['url']).hostname in STOCK_CDNS:
+                                labels.append(PurePosixPath(unquote(urlsplit(candidate['url']).path)).stem
+                                              .split('_', 1)[0].replace('-', ' '))
+                            result['labels'] = list(dict.fromkeys(result['labels'] + list(filter(None, labels))))[:6]
+                if matched:
+                    check['matched_images'] = sorted(matched)
+                    if check['status'] != 'incomplete' or api_match:
+                        check['status'] = 'matched'
+                totals['checked'] += check['status'] in {'checked', 'matched'}
+                totals['processed'] += 1
+                totals['pending'] -= 1
+        if on_progress:
+            on_progress(dict(totals))
+    for entry in targets[totals['processed']:]:
+        check = {'url': entry['url'], 'status': 'pending', 'reason': 'Истёк бюджет проверки предоставленных ссылок.'}
+        if entry['slides']:
+            check['slides'] = sorted(entry['slides'])
+        checks.append(check)
+    for item in findings.values():
+        item['links'] = list(item['links'].values())
+        item['materials'] = list(item['materials'].values())
+    return totals | {'matched': len(findings), 'pages': checks}, findings

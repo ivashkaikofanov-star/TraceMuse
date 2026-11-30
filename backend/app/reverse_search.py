@@ -104,9 +104,9 @@ def source_url(value, *, reverse=False):
         return None
     if reverse and any(host in source.hosts for source in STOCK_SOURCES.values()) and not card_identity(url):
         return None
-    query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
-             if not key.lower().startswith('utm_') and key.lower() not in {'fbclid', 'gclid', 'yclid'}]
-    return urlunsplit(parsed._replace(query=urlencode(query), fragment=''))
+    query = [part for part in parsed.query.split('&') if not unquote(part.partition('=')[0]).lower().startswith('utm_')
+             and unquote(part.partition('=')[0]).lower() not in {'fbclid', 'gclid', 'yclid'}]
+    return urlunsplit(parsed._replace(query='&'.join(query), fragment=''))
 
 
 def source_key(url):
@@ -129,7 +129,9 @@ def source_key(url):
         return 'unsplash.com', 'photo', photo_id
     if host == 'backiee.com' and (card := re.fullmatch(r'/wallpaper/[^/]+/(\d+)', path)):
         return host, 'wallpaper', card[1]
-    return host, parsed.path.rstrip('/'), tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+    pairs = parse_qsl(parsed.query, keep_blank_values=True)
+    query = sorted(pairs) if len({key for key, _ in pairs}) == len(pairs) else pairs
+    return host, parsed.path.rstrip('/'), tuple(query)
 
 
 def license_links(matches):

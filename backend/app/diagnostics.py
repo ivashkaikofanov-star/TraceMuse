@@ -239,7 +239,7 @@ def main():
         reference = None
         if args.reference:
             with args.reference.open('rb') as file:
-                reference = ('reference.pptx', presentation_links(file))
+                reference = ('reference.pptx', presentation_links(file, located=True))
         with args.presentation.open('rb') as file:
             row = run_audit(file, args.presentation.name, True, args.ai_search, 'commercial',
                             reference=reference, use_cache=False)

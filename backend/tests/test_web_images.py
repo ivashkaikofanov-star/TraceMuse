@@ -160,6 +160,40 @@ def test_crop_remains_a_possible_match(tmp_path, monkeypatch):
     assert item['rights']['action'] == 'unverified'
 
 
+def test_provided_links_cover_later_slides_in_batches_and_mark_pending_per_image(tmp_path, monkeypatch):
+    _, path = raster(tmp_path)
+    original = path.read_bytes()
+    previews = {}
+    first = extract(path, path.name, previews=previews)['images'][0] | {'location': 'Слайд 23'}
+    Image.new('RGB', (200, 150), 'green').save(path)
+    second = extract(path, path.name, previews=previews)['images'][0] | {'location': 'Слайд 2'}
+    extraction = {'format': 'PPTX', 'images': [first, second], 'links': []}
+    urls = [f'https://fixture.example.org/photos/{i}' for i in range(1, 24)]
+    reference = [{'url': url, 'slides': [i]} for i, url in enumerate(urls, 1)]
+    media = 'https://fixture.example.org/photo.jpg'
+    html = (f'<script type="application/ld+json">{{"@type":"ImageObject","contentUrl":"{media}",'
+            '"license":"https://creativecommons.org/publicdomain/zero/1.0/"}</script>').encode()
+    pages = {url: ('text/html', b'<p>Missing media</p>') for url in urls}
+    pages[urls[-1]] = ('text/html', html)
+    pages[media] = ('image/jpeg', original)
+    install_pages(monkeypatch, pages)
+    review = rights.review_images(extraction, 'commercial', True, False, report_previews=previews,
+                                  use_cache=False, reference=('fixture.pptx', reference))
+    assert review['linked_check']['received'] == review['linked_check']['processed'] == 23
+    assert review['linked_check']['pending'] == 0
+    assert review['items'][0]['rights']['category'] == 'cc0'
+    assert urls[-1] not in {page['url'] for page in review['items'][1]['diagnostics']['pages']}
+
+    original_compare = web_images.compare_links
+    monkeypatch.setattr(web_images, 'compare_links', lambda *args, **kwargs:
+                        original_compare(*args, **(kwargs | {'deadline': monotonic() - 1})))
+    review = rights.review_images(extraction, 'commercial', True, False, report_previews=previews,
+                                  use_cache=False, reference=('fixture.pptx', reference[-1:]))
+    assert review['linked_check']['pending'] == 1
+    assert 'linked_source_pending' in review['items'][0]['diagnostics']['blocking_gaps']
+    assert 'linked_source_pending' not in review['items'][1]['diagnostics']['blocking_gaps']
+
+
 def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
     import socket
 

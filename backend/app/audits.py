@@ -234,7 +234,7 @@ def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) 
 
 def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analysis: bool,
               intended_use: str = 'unspecified', reverse_search: bool | None = None, *,
-              reference: tuple[str, list[str]] | None = None,
+              reference: tuple[str, list[str | dict]] | None = None,
               batch_id: str | None = None, batch_position: int | None = None, use_cache: bool = True) -> dict:
     filename = display_filename(raw_filename)
     limit = settings.max_upload_mb * 1024 * 1024
@@ -364,7 +364,7 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
         if not image_reference:
             raise ExtractionError('Укажите публичную HTTP или HTTPS ссылку на страницу изображения.')
     elif linked := review.get('linked_check'):
-        urls = [page['url'] for page in linked.get('pages', []) if page.get('url')]
+        urls = [{'url': page['url'], 'slides': page.get('slides', [])} for page in linked.get('pages', []) if page.get('url')]
         if urls:
             reference = (linked.get('reference') or 'Ссылки исходной проверки', urls)
 

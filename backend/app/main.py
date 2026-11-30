@@ -125,7 +125,7 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
     reference = None
     if reference_file:
         try:
-            reference = (display_filename(reference_file.filename or ''), presentation_links(reference_file.file))
+            reference = (display_filename(reference_file.filename or ''), presentation_links(reference_file.file, located=True))
         except ExtractionError as exc:
             raise HTTPException(422, f'Проверьте презентацию со ссылками. {exc}') from exc
     items, errors = [], []

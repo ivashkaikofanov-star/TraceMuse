@@ -117,12 +117,14 @@ def _assets(extraction: dict) -> list[dict]:
         if asset is None:
             metadata = image.get('metadata') or (extraction.get('metadata', {})
                                                 if extraction.get('format') in {'JPEG', 'PNG', 'WEBP'} else {})
-            asset = {**image, 'id': f'I{len(assets) + 1}', 'locations': [], 'search_context': '', 'description': '',
+            asset = {**image, 'id': f'I{len(assets) + 1}', 'locations': [], 'slides': set(), 'search_context': '', 'description': '',
                      'metadata_hint': ' '.join(str(metadata[key]) for key in ('title', 'description') if metadata.get(key)),
                      'prefer_context': extraction.get('format') == 'PDF' or image.get('hash_origin') == 'pdf_export'}
             assets[image['sha256']] = asset
         for placement in image.get('placements') or [image]:
             location = placement.get('location') or 'Загруженное изображение'
+            if extraction.get('format') == 'PPTX' and (slide := re.fullmatch(r'Слайд (\d+)', location)):
+                asset['slides'].add(int(slide[1]))
             if placement.get('element'):
                 location = f"{location} · изображение {placement['element']}"
             if placement.get('region'):
@@ -450,14 +452,9 @@ def _blocking_gaps(state):
         blocked.append('reverse_candidates_unverified')
     if any(gap.endswith(('_candidate_budget', '_candidate_limit')) for gap in gaps) and not verified:
         blocked.append('candidate_budget')
-    if any(gap in gaps for gap in ('reverse_image_unavailable', 'linked_source_limit')):
-        blocked.extend(gap for gap in ('reverse_image_unavailable', 'linked_source_limit') if gap in gaps)
+    blocked.extend(gap for gap in ('reverse_image_unavailable', 'linked_source_pending') if gap in gaps)
     if not complete_pages and not state['engines'] and state['commons'] not in commons.EXACT_COMPLETED:
         blocked.append('originals_not_checked')
-    if not complete_pages and not state['engines'] and not covered_by_catalog and any(
-        page.get('shared_reference') and page['status'] in {'unavailable', 'incomplete'} for page in state['pages']
-    ):
-        blocked.append('provided_sources_incomplete')
     return blocked
 
 
@@ -490,7 +487,7 @@ def _verify_source(asset, intended_use, photos, url, read, state):
 
 def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled: bool,
                   previews: dict[str, bytes] | None = None, *, report_previews: dict[str, bytes] | None = None,
-                  reference: tuple[str, list[str]] | None = None, original_images=None, use_cache=True,
+                  reference: tuple[str, list[str | dict]] | None = None, original_images=None, use_cache=True,
                   image_id: str | None = None, image_reference: str | None = None) -> dict:
     assets = [asset for asset in _assets(extraction) if image_id is None or asset['id'] == image_id]
     if not assets:
@@ -514,19 +511,23 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
     read = AuditWeb()
     if image_reference and image_id:
         return _verify_source(assets[0], intended_use, photos, image_reference, read, states[assets[0]['sha256']])
-    urls = [*extraction.get('links', []), *(reference[1] if reference else [])]
+    slides = extraction.get('link_slides', {})
+    urls = [{'url': url, 'slides': slides.get(url, [])} for url in extraction.get('links', [])]
+    if reference:
+        urls.extend(reference[1])
     linked, findings = web_images.compare_links(assets, urls, photos, read=read)
     if reference:
         linked['reference'] = reference[0]
-    for sha, state in states.items():
+    for asset in assets:
+        sha, state = asset['sha256'], states[asset['sha256']]
         found = findings.get(sha, {})
-        matched_pages = {link.get('checked_url') for link in found.get('links', [])}
-        state['pages'].extend(
-            page if (len(assets) == 1 and image_id is None) or page['url'] in matched_pages
-            else page | {'shared_reference': True} for page in linked['pages']
-        )
-        if linked.get('omitted'):
-            state['gaps'].append('linked_source_limit')
+        for page in linked['pages']:
+            relevant = (asset['id'] in page.get('matched_images', []) or bool(asset['slides'].intersection(page.get('slides', [])))
+                        or (len(assets) == 1 and image_id is None))
+            if relevant:
+                state['pages'].append(page)
+                if page['status'] == 'pending':
+                    state['gaps'].append('linked_source_pending')
         for material in found.get('materials', []):
             _record_match(state['materials'], material)
         state['web_matches'].update((link['url'], link) for link in found.get('links', []))

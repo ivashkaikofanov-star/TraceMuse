@@ -92,6 +92,7 @@ class Result:
         self.text: list[str] = []
         self.text_length = 0
         self.links: dict[str, None] = {}
+        self.link_slides: dict[str, set[int]] = {}
         self.metadata: dict = {}
         self.images: list[dict] = []
         self.warnings: list[str] = []
@@ -103,7 +104,7 @@ class Result:
         if message not in self.warnings and len(self.warnings) < MAX_WARNINGS:
             self.warnings.append(message)
 
-    def add_text(self, value: str) -> None:
+    def add_text(self, value: str, *, slide: int | None = None) -> None:
         value = WHITESPACE.sub(' ', value).strip()
         if not value:
             return
@@ -115,9 +116,9 @@ class Result:
             self.text.append(value)
             self.text_length += len(value) + 1
         for link in LINK_PATTERN.finditer(value[:MAX_TEXT]):
-            self.add_link(link.group().rstrip('.,;:!?)]}'))
+            self.add_link(link.group().rstrip('.,;:!?)]}'), slide=slide)
 
-    def add_link(self, value: str) -> None:
+    def add_link(self, value: str, *, slide: int | None = None) -> None:
         value = value.strip()
         if not value or len(value) > 2048 or any(ord(char) < 32 for char in value):
             return
@@ -129,12 +130,15 @@ class Result:
             return
         if url.scheme in {'http', 'https'} and not url.hostname:
             return
-        if value in self.links:
-            return
-        if len(self.links) >= MAX_LINKS:
+        if value not in self.links and len(self.links) >= (MAX_ARCHIVE_ENTRIES if self.kind == 'PPTX' else MAX_LINKS):
             self.warn('Достигнут предел сохранённых ссылок.')
             return
         self.links[value] = None
+        if slide is not None:
+            self.link_slides.setdefault(value, set()).add(slide)
+
+    def located_links(self) -> list[dict]:
+        return [{'url': url, 'slides': sorted(self.link_slides.get(url, ()))} for url in self.links]
 
     def add_image(self, record: dict) -> None:
         if len(self.images) >= MAX_IMAGES:
@@ -153,6 +157,8 @@ class Result:
         }
         if self.entries is not None:
             result['entries'] = self.entries
+        if self.link_slides:
+            result['link_slides'] = {url: sorted(slides) for url, slides in self.link_slides.items()}
         return result
 
 
@@ -650,14 +656,17 @@ def _read_office(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
             except (KeyError, ValueError):
                 pass
         placements = {}
+        slide_relationships = {}
         for number, name in enumerate(parts, start=1):
             try:
                 part = main_part if name == main else archive.xml(name)
                 text_start = len(result.text)
                 for element in part.iter():
                     if _local(element.tag) == 'p':
-                        result.add_text(''.join(node.text or '' for node in element.iter() if _local(node.tag) in {'t', 'instrText'}))
+                        result.add_text(''.join(node.text or '' for node in element.iter() if _local(node.tag) in {'t', 'instrText'}),
+                                        slide=number if result.kind == 'PPTX' else None)
                 if result.kind == 'PPTX':
+                    slide_relationships[f'ppt/slides/_rels/{PurePosixPath(name).name}.rels'] = number
                     context = ' '.join(result.text[text_start:])[:360]
                     for target, placement in _slide_images(archive, name, part, number, context, slide_size):
                         locations = placements.setdefault(target, [])
@@ -670,7 +679,7 @@ def _read_office(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
                 if name.startswith(f'{prefix}/') and name.endswith('.rels'):
                     for relation in _relationships(archive, name):
                         if relation.get('TargetMode', '').lower() == 'external':
-                            result.add_link(relation.get('Target', ''))
+                            result.add_link(relation.get('Target', ''), slide=slide_relationships.get(name))
                 elif name.startswith(f'{prefix}/media/') and PurePosixPath(name).suffix.lower() in MEDIA_EXTENSIONS:
                     if len(result.images) >= MAX_IMAGES:
                         result.warn('Достигнут предел сохранённых изображений.')
@@ -859,8 +868,8 @@ def extract(path: Path, filename: str, *, previews: dict[str, bytes] | None = No
         return serialized
 
 
-def presentation_links(stream: BinaryIO) -> list[str]:
+def presentation_links(stream: BinaryIO, *, located=False) -> list[str] | list[dict]:
     """Read the links in an optional source presentation using the normal archive limits."""
     stream.seek(0)
     result = _extract(stream, 'sources.pptx', 'PPTX', ReadBudget())
-    return list(result.links)
+    return result.located_links() if located else list(result.links)

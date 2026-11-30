@@ -173,7 +173,10 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         audit_url = f'/api/audits/{audit_id}'
         review = session.get(audit_url + '/report.json').json()['result']['image_review']
         assert review['linked_check'] == {'reference': 'sources.pptx', 'checked': 1, 'eligible': 1, 'matched': 1,
-                                          'pages': [{'url': media, 'status': 'matched', 'reason': '', 'media_checked': 1}]}
+                                          'received': 2, 'processed': 1, 'pending': 0, 'skipped': 1,
+                                          'skip_reasons': {'unsupported_url': 1},
+                                          'pages': [{'url': media, 'status': 'matched', 'reason': '', 'media_checked': 1,
+                                                     'matched_images': ['I1']}]}
         assert not review['items'][0]['reverse_attempts']
         item, = review['items']
         assert item['web_matches'][0]['url'] == media
