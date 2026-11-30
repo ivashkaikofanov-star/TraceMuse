@@ -34,6 +34,7 @@ from .report import render_pdf
 from .reverse_search import _lens_python, search_previews
 from .rights import _commons_hash, _outcome, _state
 from .image_report import image_cards
+from .watermark import ocr_readiness
 
 
 def _exiftool():
@@ -46,6 +47,14 @@ def _exiftool():
     except (OSError, subprocess.SubprocessError):
         pass
     return 'error', 'ExifTool не смог вывести версию.'
+
+
+def _ocr():
+    result = ocr_readiness()
+    message = {'unavailable': 'Tesseract не найден.', 'error': 'Не удалось получить языки Tesseract.',
+               'ready': 'Русский и английский языки доступны.',
+               'language_missing': 'Установите отсутствующие языки: ' + ', '.join(result['missing'])}
+    return ('ok' if result['status'] == 'ready' else result['status'], message[result['status']], result)
 
 
 def _public_page():
@@ -117,7 +126,8 @@ def search_checks() -> list[dict]:
         return attempt['status'], attempt.get('message') or f'Страниц найдено: {len(result.matches)}.', attempt.get('details')
 
     checks = {'Яндекс.Картинки': lambda: reverse('yandex'), 'Google Lens': lambda: reverse('lens'),
-              'Wikimedia Commons': _commons, 'ExifTool': _exiftool, 'Загрузка публичных страниц': _public_page}
+              'Wikimedia Commons': _commons, 'ExifTool': _exiftool, 'Tesseract OCR': _ocr,
+              'Загрузка публичных страниц': _public_page}
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {name: pool.submit(check) for name, check in checks.items()}
         results = []
@@ -160,7 +170,8 @@ def _audit_summary(audit):
             'text': data.get('text'), 'gaps': data.get('gaps'), 'resolution': data.get('resolution'),
             'metadata': (data.get('metadata') or {}).get('status'),
             'blocking_gaps': data.get('blocking_gaps'), 'catalogs': data.get('catalogs'),
-            'watermark': data.get('watermark'), 'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
+            'watermark': data.get('watermark'), 'ocr': data.get('ocr'),
+            'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
         })
     return {'available': True, 'options': result.get('options', {}), 'build': result.get('build'), 'images': items}
 
@@ -193,6 +204,7 @@ def _environment():
             'frontend_built': frontend.is_file(),
             'frontend_index_sha256': sha256(frontend.read_bytes()).hexdigest() if frontend.is_file() else None,
             'database': db_location,
+            'ocr': ocr_readiness(),
             'packages': {name: _version(name) for name in ('fastapi', 'httpx', 'PicImageSearch', 'pillow', 'extruct')}}
 
 

@@ -21,12 +21,13 @@ from .catalog_search import catalog_adapters
 from .db import connect
 from .deepseek import plan_image_searches
 from .evidence import HTTP_HEADERS, _pages, _plain, _query, _read
-from .license_evidence import _exiftool_executable, _image_metadata, field_url
+from .license_evidence import MetadataReadError, _exiftool_executable, _image_metadata
 from .public_web import FetchError, retry_after
 from .photo_license import CONFIRMED_MATCHES, commercial_conditions, photo_credit
 from .reverse_search import NAMES, LICENSE_SITES, license_links, search_previews, source_key, source_url
 from .visual_match import normalized
-from .watermark import watermark_hints
+from .stock_sources import card_from_clue
+from .watermark import clue_hints, recognize_watermark
 
 NETWORK_ERRORS = (httpx.HTTPError, OSError, ValueError, TypeError, AttributeError, Image.DecompressionBombError)
 STOP_WORDS = set('image photo picture logo photograph illustration background slide png jpg jpeg svg webp img file picture vector and with from this version crop copy of the in a by on is for corbis stock фотография слайд фото изображение логотип презентация картинка рисунок скачать версия'.split())
@@ -190,24 +191,45 @@ def _check_pages(asset, previews, urls, state, read, hints=None, *, deadline=Non
     return checks
 
 
-def _metadata(asset, originals, executable, deadline, state, previews, read):
-    data = originals.get(asset['sha256'])
-    if not executable or not data:
-        state['metadata'] = {'status': 'unavailable' if not executable else 'no_original'}
+def _metadata_values(value, depth=0):
+    if depth > 3:
         return
-    metadata = _image_metadata(data, '/' + asset['name'], deadline, executable)
-    state['metadata'] = {'status': 'checked', 'fields': metadata}
-    for field in ('Title', 'Description', 'Creator', 'Artist', 'By-line', 'Credit'):
-        if value := metadata.get(field):
-            state['labels'].append(_plain(value if isinstance(value, str) else ' '.join(map(str, value[:4]))
-                                          if isinstance(value, list) else '', 120))
-    addresses = list(dict.fromkeys(
-        address for field in ('Source', 'WebStatement', 'License')
-        if (address := source_url(field_url(metadata.get(field))))
-        and urlsplit(address).hostname != 'creativecommons.org'
-    ))
+    if isinstance(value, (str, int)):
+        if value := _plain(str(value), 240):
+            yield value
+    elif isinstance(value, (dict, list)):
+        children = list(value.values()) if isinstance(value, dict) else value
+        for child in children[:12]:
+            yield from _metadata_values(child, depth + 1)
+
+
+def _metadata(asset, originals, executable, deadline, state, previews, read):
+    if asset['sha256'] not in originals:
+        state['metadata'] = {'status': 'no_original'}
+        return
+    if not executable:
+        state['metadata'] = {'status': 'unavailable'}
+        return
+    try:
+        metadata = _image_metadata(originals.get(asset['sha256']), '/' + asset['name'], deadline, executable, strict=True)
+    except MetadataReadError as exc:
+        state['metadata'] = {'status': 'error', 'reason': str(exc)}
+        return
+    state['metadata'] = {'status': 'checked' if metadata else 'no_metadata', 'fields': metadata}
+    labels = ('Title', 'Description', 'ImageDescription', 'ObjectName', 'Caption-Abstract', 'Creator', 'Artist',
+              'By-line', 'Credit', 'ImageSupplier', 'Licensor', 'Identifier', 'ImageSupplierImageID', 'DocumentID')
+    for field in labels:
+        state['labels'].extend(list(_metadata_values(metadata.get(field)))[:4])
+    addresses = {address for field in ('Source', 'WebStatement', 'License', 'Licensor')
+                 for value in _metadata_values(metadata.get(field))
+                 if (address := source_url(value)) and urlsplit(address).hostname != 'creativecommons.org'}
+    clues = [hint for value in state['labels'] for hint in clue_hints(value) if hint['kind'] == 'asset_id']
+    for supplier in (*_metadata_values(metadata.get('ImageSupplier')), *_metadata_values(metadata.get('Credit'))):
+        for identifier in _metadata_values(metadata.get('ImageSupplierImageID')):
+            clues.extend(hint for hint in clue_hints(f'{supplier} {identifier}') if hint['kind'] == 'asset_id')
+    addresses.update(url for hint in clues if (url := card_from_clue(hint['provider'], hint['id'])))
     if addresses:
-        _check_pages(asset, previews, addresses, state, read)
+        _check_pages(asset, previews, sorted(addresses)[:12], state, read, deadline=deadline)
 
 
 def _indexed_source(media_url):
@@ -328,7 +350,7 @@ def _outcome(asset, state, intended_use, preview, status):
         'web_matches': list(state['web_matches'].values()), 'reverse_attempts': attempts,
         'diagnostics': {key: state[key] for key in (
             'pages', 'candidates', 'metadata', 'commons', 'text', 'queries', 'gaps', 'cache', 'seconds', 'resolution',
-            'blocking_gaps', 'catalogs', 'watermark', 'commons_detail', 'image_input',
+            'blocking_gaps', 'catalogs', 'watermark', 'ocr', 'commons_detail', 'image_input',
         )} | {key: asset.get(key) for key in ('sha256', 'sha1', 'phash', 'width', 'height', 'format')},
     }
     choice = {'keep': 'Можно использовать', 'credit': 'Нужна подпись', 'restricted': 'Заменить',
@@ -350,7 +372,8 @@ def _state():
             'attempts': [], 'engines': [], 'metadata': {'status': 'not_started'},
             'commons': 'not_started', 'text': 'not_started', 'queries': [], 'gaps': [],
             'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started',
-            'blocking_gaps': [], 'catalogs': [], 'watermark': [], 'commons_detail': {}, 'image_input': {}}
+            'blocking_gaps': [], 'catalogs': [], 'watermark': [], 'ocr': {'status': 'not_started'},
+            'commons_detail': {}, 'image_input': {}}
 
 
 def _search_variant(asset, originals, previews):
@@ -567,6 +590,16 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 if _confirmed(state['materials']):
                     state['resolution'] = 'commons'
                     return
+                state['ocr'] = recognize_watermark(originals.get(sha) or photos.get(sha))
+                hints = state['ocr'].get('hints', [])
+                state['watermark'] = list(dict.fromkeys(hint['value'] for hint in hints))
+                cards = [url for hint in hints if hint['kind'] == 'asset_id'
+                         and (url := card_from_clue(hint['provider'], hint['id']))]
+                if cards:
+                    _check_pages(asset, photos, cards, state, read)
+                    if _confirmed(state['materials']):
+                        state['resolution'] = 'ocr_id'
+                        return
                 variant = None
                 if previews is not None:
                     variant, input_kind = _search_variant(asset, originals, previews)
@@ -579,14 +612,13 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                             return
                     else:
                         state['gaps'].append('reverse_image_unavailable')
-                terms = (asset['description'], asset['metadata_hint'], *state['labels'],
+                terms = (*state['watermark'], asset['description'], asset['metadata_hint'], *state['labels'],
                          asset['search_context'], asset['name'].rsplit('.', 1)[0])
                 _search_terms(client, asset, photos, state, terms, 22, 4)
                 if _confirmed(state['materials']):
                     state['resolution'] = 'text'
                     return
-                state['watermark'] = watermark_hints(originals.get(sha) or photos.get(sha))
-                _search_catalogs(client, asset, photos, state, (*state['watermark'], *terms), read)
+                _search_catalogs(client, asset, photos, state, terms, read)
                 if _confirmed(state['materials']):
                     return
                 if previews is not None and variant:

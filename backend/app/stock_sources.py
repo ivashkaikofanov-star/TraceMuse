@@ -63,6 +63,14 @@ def media_identity(url):
     return None
 
 
+def card_from_clue(provider, asset_id):
+    if not re.fullmatch(r'[1-9]\d{3,15}', asset_id):
+        return None
+    if provider in {'РИА Новости', 'РИА Новости Медиабанк'}:
+        return f'https://riamediabank.ru/media/{asset_id}.html'
+    return None
+
+
 def _editorial(page_url, page_data, declarations):
     if re.search(r'/(?:editorial|news-photo)/', urlsplit(page_url).path, re.I):
         return True

@@ -28,6 +28,10 @@ SOURCE_NAMES = {'json-ld': 'JSON-LD на сайте', 'microdata': 'Microdata н
 READ_ERRORS = (OSError, ValueError, SyntaxError)
 
 
+class MetadataReadError(ValueError):
+    pass
+
+
 def host_matches(host, domain):
     return bool(host and (host == domain or host.endswith('.' + domain)))
 
@@ -49,7 +53,8 @@ def _name(value):
         return ', '.join(filter(None, (_name(item) for item in value[:3] if isinstance(item, (dict, str)))))[:200]
     if isinstance(value, dict):
         properties = value.get('properties')
-        value = properties.get('name') if isinstance(properties, dict) else value.get('name')
+        value = (properties.get('name') if isinstance(properties, dict)
+                 else value.get('name') or value.get('x-default') or value.get('ru-RU') or value.get('en-US'))
     return _plain(value, 200)
 
 
@@ -166,9 +171,11 @@ def _exiftool_executable():
     return None
 
 
-def _image_metadata(data, image_url, deadline, executable):
+def _image_metadata(data, image_url, deadline, executable, *, strict=False):
     remaining = deadline - monotonic()
     if remaining <= 0:
+        if strict:
+            raise MetadataReadError('timeout')
         return {}
     suffix = Path(urlsplit(image_url).path).suffix.lower()
     suffix = suffix if suffix in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif'} else '.jpg'
@@ -177,15 +184,25 @@ def _image_metadata(data, image_url, deadline, executable):
             image = Path(directory) / f'image{suffix}'
             image.write_bytes(data)
             response = subprocess.run(
-                [executable, '-json', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
+                [executable, '-json', '-struct', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
                  '-XMP-dc:Creator', '-EXIF:Artist', '-EXIF:Copyright', '-IPTC:By-line', '-IPTC:Credit', '-IPTC:Source',
-                 '-XMP-dc:Title', '-XMP-dc:Description', '-EXIF:ImageDescription', '-XMP-cc:License', '-XMP-dc:Source', str(image)], capture_output=True, check=True,
+                 '-XMP-dc:Title', '-XMP-dc:Description', '-EXIF:ImageDescription', '-XMP-cc:License', '-XMP-dc:Source',
+                 '-XMP-xmpRights:UsageTerms', '-XMP-plus:Licensor', '-XMP-plus:ImageSupplier',
+                 '-XMP-plus:ImageSupplierImageID', '-XMP-xmp:Identifier', '-XMP-xmpMM:DocumentID',
+                 '-IPTC:ObjectName', '-IPTC:Caption-Abstract', '-IPTC:OriginalTransmissionReference', str(image)],
+                capture_output=True, check=True,
                 timeout=min(3, remaining),
             )
+        if len(response.stdout) > 512_000:
+            raise MetadataReadError('output_limit')
         payload = json.loads(response.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise MetadataReadError('timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'read_failed') from exc
         return {}
     if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        if strict:
+            raise MetadataReadError('invalid_response')
         return {}
     return {key: value for key, value in payload[0].items() if key != 'SourceFile'}
 

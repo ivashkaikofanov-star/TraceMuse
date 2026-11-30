@@ -38,7 +38,7 @@ npm.cmd --prefix frontend run build
 
 Дополнительный текстовый поиск использует Wikimedia Commons и публичный API Openverse. Кандидаты Openverse проходят ту же проверку изображения и условий на сайте источника. При ограничении API поиск продолжается по остальным источникам. Дополнительный адаптер можно выключить через `OPENVERSE_SEARCH=false`.
 
-Бюджет одного запуска Google Lens задаётся в `LENS_TIMEOUT_SECONDS` в пределах от 20 до 90 секунд. Если установлен Tesseract, TraceMuse использует его локально для поиска читаемых доменов в водяных знаках. Для другого местоположения программы укажите `TESSERACT_PATH`. Водяной знак используется как поисковая подсказка.
+Бюджет одного запуска Google Lens задаётся в `LENS_TIMEOUT_SECONDS` в пределах от 20 до 90 секунд. Tesseract локально ищет на изображении подписи авторов, домены, названия фотобанков и номера материалов. Эти подсказки направляют поиск карточек, а применимость условий определяется после сверки изображения. `OCR_TIMEOUT_SECONDS` задаёт время распознавания одного изображения, по умолчанию 6 секунд.
 
 ### Необязательные инструменты
 
@@ -51,6 +51,8 @@ py -3.13 -m venv backend\.venv-lens
 ```
 
 Для чтения IPTC/XMP установите [ExifTool](https://exiftool.org/). TraceMuse подхватит `C:/VS CODE/exiftool-13.64_64/exiftool.exe` из `backend/.env.defaults`, если программа находится там. Для другого пути задайте `EXIFTOOL_PATH` в локальном `backend/.env` или добавьте ExifTool в PATH.
+
+Для OCR на Windows установите Tesseract и языки English (`eng`) и Russian (`rus`). Укажите `TESSERACT_PATH="C:/Program Files/Tesseract-OCR/tesseract.exe"` в `backend/.env`. Команда `& 'C:\\Program Files\\Tesseract-OCR\\tesseract.exe' --list-langs` покажет доступные языки. При установке вручную поместите файлы `eng.traineddata` и `rus.traineddata` в каталог `tessdata` рядом с программой. [Tesseract для Windows](https://github.com/UB-Mannheim/tesseract/wiki) · [Языковые данные](https://github.com/tesseract-ocr/tessdata_fast)
 
 ## Подключение ИИ
 

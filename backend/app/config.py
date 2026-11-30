@@ -25,6 +25,7 @@ class Settings(BaseSettings):
     lens_timeout_seconds: int = Field(45, ge=20, le=90)
     openverse_search: bool = True
     tesseract_path: str = ""
+    ocr_timeout_seconds: float = Field(6, ge=2, le=20)
     bright_data_proxy_user: str = ""
     bright_data_proxy_password: SecretStr = SecretStr("")
     bright_data_ca_file: str = ""
