@@ -183,7 +183,7 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
   </section>
 }
 
-function SearchDiagnostics() {
+function SearchDiagnostics({ readiness }: { readiness: Settings['search'] }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [checks, setChecks] = useState<{ name: string, status: string, message: string }[]>([])
@@ -201,6 +201,13 @@ function SearchDiagnostics() {
   }
   return <details className="panel form-panel provider-advanced">
     <summary>Диагностика поиска</summary>
+    {readiness && <ul className="bullet-list">
+      <li>OCR · {readiness.ocr.status === 'ready' ? 'русский и английский доступны'
+        : readiness.ocr.status === 'language_missing' ? `нужны языки ${readiness.ocr.missing.join(', ')}` : 'требуется проверка Tesseract'}</li>
+      <li>ExifTool · {readiness.exiftool ? 'доступен' : 'не найден'}</li>
+      <li>Google Lens · {readiness.lens ? 'окружение найдено' : 'окружение отсутствует'}</li>
+      {Object.entries(readiness.optional_keys).map(([name, configured]) => <li key={name}>{name} · {configured ? 'есть ключ' : 'ключ не задан'}</li>)}
+    </ul>}
     <p className="muted">Для проверки Яндекса и Lens отправляется тестовое изображение.</p>
     <button className="button button-secondary" type="button" disabled={busy} onClick={() => void run()}>
       {busy ? 'Проверяем компоненты…' : 'Проверить доступность компонентов'}
@@ -250,7 +257,7 @@ export function SettingsPage() {
         {settings.provider_override && <small className="muted">Подключение задано при запуске через AI_PROVIDER.</small>}
       </section>
       {settings.ai && <ProviderCard key={settings.ai.provider} provider={settings.ai} onSave={setSettings} />}
-      <SearchDiagnostics />
+      <SearchDiagnostics readiness={settings.search} />
       {settings.legal_registries.length > 0 && <details className="panel form-panel provider-advanced">
         <summary><ShieldCheck size={17} /> Официальные реестры</summary>
         <ul className="registry-directory">

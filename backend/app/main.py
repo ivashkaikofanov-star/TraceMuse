@@ -24,7 +24,7 @@ from .db import connect, database_path, init_db
 from .deepseek import (active_provider, choose_provider, configure_provider, connection_settings,
                        has_key, is_configured, legacy_tls_compatibility, list_models, migrate_legacy_profile,
                        provider_choices, provider_override, test_connection)
-from .diagnostics import search_checks
+from .diagnostics import search_checks, search_readiness
 from .evidence import LEGAL_REGISTRIES
 from .extraction import ExtractionError, presentation_links
 from .progress import audit_progress, start_progress
@@ -392,7 +392,8 @@ def get_settings():
                for name in provider_choices()]
     return {'ai': next((item for item in choices if item['provider'] == provider), None),
             'active_provider': provider, 'provider_override': bool(provider_override()), 'providers': choices, 'legal_registries': LEGAL_REGISTRIES,
-            'deepseek_configured': has_key('deepseek'), 'deepseek_model': connection_settings('deepseek')['model']}
+            'deepseek_configured': has_key('deepseek'), 'deepseek_model': connection_settings('deepseek')['model'],
+            'search': search_readiness()}
 
 
 @app.put('/api/settings/active')

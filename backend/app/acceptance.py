@@ -3,7 +3,7 @@
 import argparse
 import json
 import os
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha1, sha256
 from io import BytesIO
 from pathlib import Path
@@ -33,6 +33,13 @@ CONTROLS = (
     ('!_Bright_Lights_Ceiling_!.jpg', 'cc0', 'Accusedtoppat',
      '3d827f1b6f588ec1d897d2a52ee5b2f8ea848d0f35736a9377ad0a9760dd5436'),
 )
+GLOBAL_SHA256 = 'ce1ee4de87e85b335a1cb10732a664417db7cb78a1b4e03aaab2a411c5a62979'
+GLOBAL_BASELINE = {
+    'global-A': {'audit': 37, 'images': 71, 'originals_available': 51,
+                 'images_with_ocr_hints': 0, 'images_matched': 21, 'conditions_confirmed': 0},
+    'global-B': {'audit': 38, 'images': 71, 'originals_available': 51,
+                 'images_with_ocr_hints': 0, 'images_matched': 26, 'conditions_confirmed': 0},
+}
 
 
 def write_json(path, data):
@@ -111,7 +118,8 @@ def local_server(database):
                 raise RuntimeError('Could not start the local TraceMuse server')
             sleep(0.05)
         port = server.servers[0].sockets[0].getsockname()[1]
-        with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False, timeout=600) as client:
+        timeout = httpx.Timeout(14_400, connect=10)
+        with httpx.Client(base_url=f'http://127.0.0.1:{port}', trust_env=False, timeout=timeout) as client:
             client.get('/api/health').raise_for_status()
             yield client
     finally:
@@ -120,12 +128,13 @@ def local_server(database):
 
 
 def upload(client, files, *, reference=None, reverse=False):
-    parts = [('files', (file.name, file.read_bytes())) for file in files]
-    if reference:
-        parts.append(('reference', (reference.name, reference.read_bytes())))
     data = {'online_search': 'true', 'reverse_search': str(reverse).lower(),
             'ai_analysis': 'false', 'use_cache': 'false', 'intended_use': 'commercial'}
-    response = client.post('/api/audits', files=parts, data=data)
+    with ExitStack() as streams:
+        parts = [('files', (file.name, streams.enter_context(file.open('rb')))) for file in files]
+        if reference:
+            parts.append(('reference', (reference.name, streams.enter_context(reference.open('rb')))))
+        response = client.post('/api/audits', files=parts, data=data)
     response.raise_for_status()
     payload = response.json()
     if payload.get('errors') or len(payload.get('items', [])) != len(files):
@@ -143,6 +152,28 @@ def pdf_links(data):
     if not len(pages):
         raise ValueError('PDF contained no pages')
     return links
+
+
+def peak_rss_bytes():
+    if os.name != 'nt':
+        import resource
+        from sys import platform
+
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if platform == 'darwin' else 1024)
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('page_faults', wintypes.DWORD),
+                    ('peak_working_set', ctypes.c_size_t), ('remaining', ctypes.c_size_t * 7)]
+
+    counters = Counters()
+    counters.size = ctypes.sizeof(counters)
+    handle = ctypes.windll.kernel32.GetCurrentProcess
+    handle.restype = wintypes.HANDLE
+    read = ctypes.windll.psapi.GetProcessMemoryInfo
+    read.argtypes = (wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD)
+    return counters.peak_working_set if read(handle(), ctypes.byref(counters), counters.size) else None
 
 
 def run_case(client, directory, label, files, manifest=None, *, reference=None, reverse=False, hash_field='sha256'):
@@ -171,6 +202,8 @@ def run_case(client, directory, label, files, manifest=None, *, reference=None, 
                 card = cards.get(image['id'], {})
                 if url := card.get('source_url'):
                     sources.add(source_key(url))
+                if terms := card.get('license_url'):
+                    sources.add(source_key(terms))
                 if manifest is None:
                     result['confirmed'] += bool(url)
                     continue
@@ -186,6 +219,9 @@ def run_case(client, directory, label, files, manifest=None, *, reference=None, 
                     and (licence == 'cc0' or wanted['author'] in card.get('credit', ''))):
                     result['confirmed'] += 1
             result['audits'].append(detail)
+            if reverse and manifest is None:
+                diagnostics_name = f'{label}-{index}-report.json' if len(files) > 1 else f'{label}-report.json'
+                write_json(directory / diagnostics_name, raw)
             data = client.get(endpoint + '/report.pdf').raise_for_status().content
             filename = f'{label}-{index}.pdf' if len(files) > 1 else f'{label}.pdf'
             (directory / filename).write_bytes(data)
@@ -205,6 +241,7 @@ def run_case(client, directory, label, files, manifest=None, *, reference=None, 
     except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError) as exc:
         result['error'] = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
     result['seconds'] = round(monotonic() - started, 1)
+    result['peak_process_rss_bytes'] = peak_rss_bytes()
     return result
 
 
@@ -212,16 +249,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=BACKEND_DIR.parent / 'test-artifacts' / 'control')
     parser.add_argument('--presentation', type=Path, action='append', default=[])
+    parser.add_argument('--blind', type=Path)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--global-only', action='store_true')
     args = parser.parse_args()
+    if bool(args.blind) != bool(args.reference) or (args.global_only and not args.blind):
+        parser.error('--blind and --reference are required together for global A/B')
     args.output.mkdir(parents=True, exist_ok=True)
     directory = Path(mkdtemp(prefix='run-', dir=args.output.resolve()))
     print(directory, flush=True)
     report = {'stages': {}}
     stages = report['stages']
     try:
-        controls = create_controls(directory)
-        stages['fixtures'] = {'status': 'PASS', 'total': len(controls)}
-        print('PASS fixtures', flush=True)
+        controls = []
+        if not args.global_only:
+            try:
+                controls = create_controls(directory)
+                stages['fixtures'] = {'status': 'PASS', 'total': len(controls)}
+                print('PASS fixtures', flush=True)
+            except (httpx.HTTPError, ImportError, OSError, ValueError, TypeError) as exc:
+                stages['fixtures'] = {'status': 'FAIL', 'error': str(exc)}
+                print(f'FAIL fixtures: {exc}', flush=True)
         with TemporaryDirectory(prefix='tracemuse-acceptance-') as temporary, local_server(Path(temporary) / 'test.sqlite3') as client:
             report['build'] = client.get('/api/health').raise_for_status().json().get('build')
             cases = [
@@ -231,18 +279,34 @@ def main():
                  'recompressed_sha256'),
                 ('D-blind', [directory / 'recompressed.pptx'], {'reverse': True}, 'recompressed_sha256'),
             ]
-            for label, files, options, field in cases:
+            for label, files, options, field in cases if controls else []:
                 result = run_case(client, directory, label, files, controls, hash_field=field, **options)
                 stages[label] = result
                 print(f"{result['status']} {label} {result['confirmed']}/{result['expected']}", flush=True)
+            if args.blind:
+                with args.blind.open('rb') as file:
+                    from hashlib import file_digest
+
+                    digest = file_digest(file, 'sha256').hexdigest()
+                for label, reference in (('global-A', None), ('global-B', args.reference)):
+                    result = run_case(client, directory, label, [args.blind], reference=reference, reverse=True)
+                    stages[label] = result | {'baseline_input_sha256_matches': digest == GLOBAL_SHA256}
+                    if digest == GLOBAL_SHA256 and result['audits']:
+                        baseline = GLOBAL_BASELINE[label]
+                        metrics = result['audits'][0]['metrics']
+                        stages[label]['baseline'] = baseline
+                        stages[label]['delta'] = {key: metrics[key] - value for key, value in baseline.items() if key in metrics}
+                    print(f"{result['status']} {label} {result['confirmed']}", flush=True)
+                    write_json(directory / 'diagnostics.json', report)
             for index, file in enumerate(args.presentation, 1):
                 label = f'user-{index}'
                 result = run_case(client, directory, label, [file], reverse=True)
                 stages[label] = result | {'file': file.name}
                 print(f"{result['status']} {label} {result['confirmed']}", flush=True)
-            stages['E-pdf'] = {'status': 'PASS' if all(stages[label].get('pdf_status') == 'PASS'
-                                                        for label, *_ in cases) else 'FAIL'}
-            print(f"{stages['E-pdf']['status']} E-pdf", flush=True)
+            if controls:
+                stages['E-pdf'] = {'status': 'PASS' if all(stages[label].get('pdf_status') == 'PASS'
+                                                            for label, *_ in cases) else 'FAIL'}
+                print(f"{stages['E-pdf']['status']} E-pdf", flush=True)
     except (ImportError, OSError, ValueError, TypeError, RuntimeError, KeyError, httpx.HTTPError) as exc:
         stage = 'server' if 'fixtures' in stages else 'fixtures'
         stages[stage] = {'status': 'FAIL', 'error': str(exc)}

@@ -203,7 +203,7 @@ def _record_match(matches, material):
 
 
 def _confirmed(matches):
-    return commercial_conditions(matches, branded=False, modified=False)['category'] != 'unknown'
+    return commercial_conditions(matches, branded=False, modified=False)['category'] not in {'unknown', 'public_domain_mark'}
 
 
 def _commons_hash(client, deadline, asset, matches):
@@ -880,7 +880,7 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                     pass
         items.append(_outcome(asset, state, intended_use, photos.get(sha), status))
         if progress:
-            progress.finish_image(asset['id'], confirmed=bool(items[-1]['source']), error=status != 'completed')
+            progress.finish_image(asset['id'], confirmed=_confirmed(state['materials']), error=status != 'completed')
 
     return {'status': 'partial' if any(item['search_status'] != 'completed' for item in items) else 'complete',
             'total': len(assets), 'checked': len(assets), 'model_status': planning['status'],

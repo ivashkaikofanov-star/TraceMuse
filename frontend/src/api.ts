@@ -129,6 +129,12 @@ export interface Settings {
   provider_override: boolean
   providers: AiProvider[]
   legal_registries: Registry[]
+  search?: {
+    ocr: { status: string, missing: string[] }
+    exiftool: boolean
+    lens: boolean
+    optional_keys: Record<string, boolean>
+  }
 }
 
 export interface Health {
