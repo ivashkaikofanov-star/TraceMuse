@@ -37,6 +37,14 @@ def _location(value: str) -> str:
     return ' · '.join(parts)
 
 
+def _search_produced_evidence(item):
+    diagnostics = item.get('diagnostics') or {}
+    return (any(link.get('verification') in {'verified', 'possible'} for link in item.get('web_matches', []))
+            or any(page.get('status') in {'matched', 'checked'} for page in diagnostics.get('pages', []))
+            or any(attempt.get('status') in {'found', 'no_results'} for attempt in item.get('reverse_attempts', []))
+            or diagnostics.get('commons') in {'checked', 'no_match', 'file_matched', 'licence_confirmed'})
+
+
 def image_cards(review: dict) -> list[ImageCard]:
     cards: list[ImageCard] = []
     for item in review.get('items', []):
@@ -68,7 +76,7 @@ def image_cards(review: dict) -> list[ImageCard]:
                 card['status'], card['action'] = 'credit', 'Добавить подпись автора:'
                 card['credit'] = item['credit']
             else:
-                card['status'], card['action'] = 'restricted', 'Заменить исходное изображение на другое.'
+                card['status'], card['action'] = 'restricted', 'Уточнить условия у источника или выбрать другое изображение.'
                 if licence['kind'] in {'paid_license_required', 'stock_download'}:
                     card['action'] = 'Оформить подходящую лицензию и сохранить подтверждение.'
                 elif licence['kind'] == 'editorial_only':
@@ -83,7 +91,9 @@ def image_cards(review: dict) -> list[ImageCard]:
             card['explanation'] = ' '.join(
                 value for value in (rights.get('detail'), rights.get('changes'), rights.get('warning')) if value
             )
-        elif item.get('search_status') in {'failed', 'partial', 'disabled', 'not_started', 'budget_exhausted'} or (
+        elif item.get('search_status') in {'failed', 'disabled', 'not_started', 'budget_exhausted'} or (
+            item.get('search_status') == 'partial' and not _search_produced_evidence(item)
+        ) or (
             'search_status' not in item and item.get('failed') and item.get('reverse_search') == 'unavailable'
         ):
             card['status'] = 'failed'

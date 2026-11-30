@@ -42,6 +42,9 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
              tuple(item['license'].get('restrictions', []))) for item in exact}) > 1:
         return _decision('unknown', 'Противоречивые сведения об изображении', 'unverified',
                          'В найденных точных копиях указаны разные авторы или условия. Разрешение не установлено.')
+    if kind == 'public_domain_mark':
+        return _decision(kind, licence['name'], 'unverified',
+                         'Каталог пометил файл как общественное достояние. Перед публикацией проверьте основание пометки для вашей юрисдикции.')
     if licence.get('commercial_allowed') is False:
         if kind == 'editorial_only':
             return _decision(kind, licence['name'], 'restricted',
@@ -76,14 +79,14 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
         return _decision(kind, licence['name'], 'conditional',
                          'Для изменённого изображения одной подписи недостаточно.', changes=changes)
     if licence.get('attribution_required') is True:
+        if kind == 'freepik_attribution':
+            return _decision(kind, licence['name'], 'credit',
+                             'Скачайте материал по бесплатной лицензии Freepik, сохраните её и добавьте готовую подпись.')
         if not source['author']:
             return _decision(kind, licence['name'], 'unverified',
                              'Лицензия требует атрибуции, но подтверждённые данные для готовой подписи не найдены.', changes=changes)
         if kind == 'cc_by' and not modified:
             changes = 'Если отредактируете изображение, укажите изменения в подписи.'
-        if kind == 'freepik_attribution':
-            return _decision(kind, licence['name'], 'credit',
-                             'Скачайте материал по бесплатной лицензии Freepik, сохраните её и добавьте готовую подпись.')
         return _decision(kind, licence['name'], 'credit',
                          'Коммерческое использование разрешено при соблюдении лицензии. Добавьте готовую подпись.',
                          warning='Пропуск обязательной атрибуции нарушает условия лицензии; правообладатель может предъявить требования.',

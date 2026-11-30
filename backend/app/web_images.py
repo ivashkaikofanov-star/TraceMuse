@@ -16,7 +16,7 @@ from PIL import Image, ImageChops, ImageStat
 
 from . import commons
 from .evidence import PlainText, _plain
-from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, image_phash, pixel_hash
+from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, _xml, image_phash, pixel_hash
 from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
@@ -143,12 +143,26 @@ def source_visual(asset, report_previews):
 
 def _image(data):
     with Image.open(BytesIO(data), formats=IMAGE_FORMATS) as image:
-        if image.width * image.height > MAX_PIXELS or getattr(image, 'is_animated', False):
-            raise FetchError('картинка превышает лимит или является анимацией')
+        if image.width * image.height > MAX_PIXELS:
+            raise FetchError('картинка превышает допустимый размер')
+        if getattr(image, 'is_animated', False):
+            image.verify()
+            return {'sha256': sha256(data).hexdigest(), 'hash_only': True}
         view = normalized(image)
         return {'sha256': sha256(data).hexdigest(), 'size': view.size,
                 'pixels': pixel_hash(view) if view.width * view.height <= 2_000_000 else None,
                 'phash': int(image_phash(view), 16), 'sample': _sample(view), 'visual': Geometry(view)}
+
+
+def _web_image(response):
+    if response.content_type == 'image/svg+xml':
+        try:
+            if _xml(response.data).tag in {'svg', '{http://www.w3.org/2000/svg}svg'}:
+                return {'sha256': sha256(response.data).hexdigest(), 'hash_only': True}
+        except (SyntaxError, ValueError):
+            pass
+        raise FetchError('сайт вернул неподдерживаемую SVG-разметку')
+    return _image(response.data)
 
 
 def _difference(left, right):
@@ -176,6 +190,8 @@ def _match(asset, candidate, sample, visual=None):
         return None
     if asset['sha256'] == candidate['sha256']:
         return 0, 'bytes', 'Файл совпал с загруженным изображением'
+    if candidate.get('hash_only') or asset.get('frames', 1) > 1:
+        return None
     if candidate['pixels'] and asset.get('pixel_sha256') == candidate['pixels']:
         return 0, 'pixels', 'Декодированные пиксели совпали'
     if not sample or not asset.get('phash') or min(asset['width'], asset['height'], *candidate['size']) < 96:
@@ -247,7 +263,8 @@ def _describe(response, deadline, read, *, page_hint=None):
         and PurePosixPath(urlsplit(response.url).path).suffix.lower() in IMAGE_SUFFIXES
     )
     if is_image:
-        return [{**_image(response.data), 'url': response.url, 'media': response.url, 'primary_media': True}], [], []
+        return [{**_web_image(response), 'url': response.url, 'media': response.url, 'primary_media': True,
+                 'source_type': 'direct_media'}], [], []
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
@@ -274,7 +291,7 @@ def _describe(response, deadline, read, *, page_hint=None):
     for url, declarations in entries:
         try:
             media = read(url, deadline, MAX_DOWNLOAD)
-            record = _image(media.data)
+            record = _web_image(media)
         except READ_ERRORS as exc:
             prefix = 'Основное изображение: ' if url in primary_media or declarations else ''
             errors.append(prefix + (str(exc) if isinstance(exc, FetchError) else 'не удалось прочитать картинку'))
@@ -282,7 +299,8 @@ def _describe(response, deadline, read, *, page_hint=None):
         candidates.append({**record, 'url': response.url, 'media': media.url, 'title': page.title,
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
                            'page_data': response.data, 'image_on_page': True, 'image_data': media.data,
-                           'primary_media': url in primary_media or bool(declarations)})
+                           'primary_media': url in primary_media or bool(declarations),
+                           'source_type': 'stock_card' if card_identity(response.url) else 'published_page'})
     addresses = dict.fromkeys(
         url for value in (page.original, page.canonical, *page.source_links)
         if value and (url := source_url(urljoin(response.url, value))) and source_key(url) != source_key(response.url)
@@ -295,7 +313,8 @@ def _material(candidate, match, deadline, read):
     parsed = urlsplit(candidate['url'])
     title = candidate.get('title') or parsed.hostname
     result = {'title': title, 'url': candidate['url'], 'match': message, 'match_kind': kind,
-              'verification': 'possible' if rank == 2 else 'verified'}
+              'verification': 'possible' if rank == 2 else 'verified',
+              'source_type': candidate.get('source_type', 'published_page')}
     if candidate.get('publisher'):
         result['publisher'] = candidate['publisher']
     if candidate.get('page_author'):
@@ -325,18 +344,20 @@ def _material(candidate, match, deadline, read):
         result['terms_url'] = evidence['url']
     if evidence.get('notice'):
         result['terms'] = evidence['notice']
-    for key in ('asset_id', 'provenance', 'evidence_scope'):
+    for key in ('asset_id', 'provenance', 'evidence_scope', 'rights_holder'):
         if key in evidence:
             result[key] = record[key] = evidence[key]
     if evidence.get('evidence_scope'):
         record['checked_at'] = datetime.now(UTC).isoformat(timespec='seconds')
     if licence := evidence.get('license'):
-        if author := (evidence.get('author') or (candidate.get('page_author') if candidate.get('primary_media') else '')):
+        card_author = candidate.get('page_author') if evidence.get('provenance') == 'official_catalog' else ''
+        if author := evidence.get('author') or card_author:
             result['author'] = record['author'] = author
         if parsed.hostname in {'www.flickr.com', 'flickr.com'} and candidate.get('primary_media'):
             evidence['source'] = result['license_source'] = 'Flickr'
         result.setdefault('terms', f'Для этого изображения указана {licence["name"]}.')
-        return result, record | {'license': licence, 'license_source': evidence['source']}
+        return result, record | {'license': licence, 'license_source': evidence['source'],
+                                 'source_type': result['source_type']}
     if evidence.get('conflict'):
         result['license_conflict'] = True
         return result, record | {'license': {}, 'license_conflict': True, 'license_source': evidence['source']}
@@ -409,7 +430,8 @@ def _commons_candidates(target, deadline, read):
     if not urls or not re.fullmatch(r'[0-9a-f]{40}', info.get('sha1') or ''):
         raise FetchError('Commons API не вернул адрес или SHA-1 исходного файла')
     base = {'url': material['url'], 'media': material.get('media_url') or urls[0],
-            'commons_material': material, 'primary_media': True, 'title': material['title'], 'page_author': material['author']}
+            'commons_material': material, 'primary_media': True, 'title': material['title'], 'page_author': material['author'],
+            'source_type': 'commons_file'}
     candidates = [base | {'api_sha1': info['sha1'], 'sha256': 'commons:' + info['sha1']}]
     errors = []
     for url in urls:
@@ -554,12 +576,14 @@ def _comparison_targets(candidate, entry, assets, indexes):
     keys = {candidate['sha256']} & assets.keys()
     if api_sha1 := candidate.get('api_sha1'):
         return keys | indexes['sha1'][api_sha1]
+    if candidate.get('hash_only'):
+        return keys
     if pixel_hash := candidate.get('pixels'):
         keys.update(indexes['pixel_sha256'][pixel_hash])
     if entry['slides']:
         for slide in entry['slides']:
             keys.update(indexes['slide'][slide])
-    elif len(assets) <= LINK_WORKERS:
+    if not entry['slides'] and len(assets) <= LINK_WORKERS:
         keys.update(assets)
     else:
         for shift in range(0, 64, 7):
@@ -601,7 +625,7 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
                     for sha in sorted(_comparison_targets(candidate, entry, assets, indexes)):
                         asset = assets[sha]
                         match = _match(asset, candidate, None)
-                        if not match and not candidate.get('api_sha1'):
+                        if not match and not candidate.get('api_sha1') and not candidate.get('hash_only'):
                             if sha not in samples:
                                 samples[sha] = source_visual(asset, previews)
                             match = _match(asset, candidate, *samples[sha])

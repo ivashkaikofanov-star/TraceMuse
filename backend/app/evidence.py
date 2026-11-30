@@ -129,6 +129,9 @@ def _license(info):
 
     if not parsed or parsed.hostname != "creativecommons.org":
         return record
+    if re.match(r"^/publicdomain/mark/1\.0(?:/|$)", parsed.path):
+        record.update(kind="public_domain_mark", name=name or "Public Domain Mark 1.0", status="catalog_declaration")
+        return record
     if re.match(r"^/publicdomain/zero/1\.0(?:/|$)", parsed.path):
         record.update(kind="cc0", name=name or "CC0 1.0", status="catalog_declaration",
                       commercial_use="Разрешено по заявленной CC0",

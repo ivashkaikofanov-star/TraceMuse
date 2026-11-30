@@ -160,6 +160,14 @@ def test_professional_catalog_rejects_other_ids_unofficial_hosts_and_non_cards()
         assert not license_evidence.extract_license(page, picture, page_data=b'', image_on_page=bound).get('license')
 
 
+def test_istock_reads_scoped_portfolio_credit():
+    card = 'https://www.istockphoto.com/vector/fixture-gm1234567-123456'
+    media = 'https://media.istockphoto.com/id/1234567/vector/fixture.jpg'
+    body = b'<aside><a href="/portfolio/someone">Suggested Artist</a></aside><p>Credit: <a href="/portfolio/fixture">Fixture Artist</a></p>'
+    evidence = license_evidence.extract_license(card, media, page_data=body, image_on_page=True)
+    assert evidence['author'] == 'Fixture Artist'
+
+
 def test_freepik_403_has_specific_manual_review(monkeypatch):
     url = 'https://www.freepik.com/free-photo/forest_123.htm'
 

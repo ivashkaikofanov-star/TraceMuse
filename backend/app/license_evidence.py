@@ -149,11 +149,13 @@ def _page_result(declarations, page_url):
         notice = _plain(row.get('copyrightNotice'), 300)
         licence = _recognized(url) if url else _licensed_text(address or notice)
         author = _name(row.get('creator') or row.get('author'))
+        holder = _name(row.get('copyrightHolder'))
         if notice or address:
             note = {'source': source, 'notice': notice or _plain(address, 250), 'url': url or ''}
         if licence.get('kind'):
-            findings[licence['kind'], licence.get('url'), author] = {
+            findings[licence['kind'], licence.get('url'), author, holder] = {
                 'source': source, 'license': licence, 'author': author, 'notice': notice, 'url': licence['url'],
+                **({'rights_holder': holder} if holder else {}),
             }
     if len(findings) == 1:
         return next(iter(findings.values()))
@@ -328,7 +330,8 @@ def _bank_rule(page_url, image_url, *, image_primary, page_data, declarations):
         asset = re.search(r'_(\d+)\.htm/?$', page.path)
         if (asset and page.path.startswith(paths) and media.path.startswith(paths)
                 and re.search(rf'-{asset[1]}\.[a-z]+$', media.path, re.I)):
-            return {'source': 'Правило Freepik', 'author': 'Freepik', 'url': FREEPIK_TERMS,
+            author = next((name for _, row in declarations if (name := _name(row.get('creator') or row.get('author')))), '')
+            return {'source': 'Правило Freepik', 'author': author, 'url': FREEPIK_TERMS,
                     'license': base | {'kind': 'freepik_attribution', 'name': 'Только с атрибуцией · Freepik License',
                                        'attribution_required': True, 'url': FREEPIK_TERMS,
                                        'usage_note': 'Скачайте материал по действующей лицензии Freepik и добавьте подпись, указанную в ней.'}}
@@ -393,7 +396,7 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
             return {'source': stock['source'], 'conflict': True,
                     'notice': 'Условия фотобанка и открытая лицензия на карточке различаются.'}
         return stock | {'author': next((name for _, row in declarations or []
-                                        if (name := _name(row.get('creator') or row.get('author')))), '')}
+                                        if (name := _name(row.get('creator') or row.get('author')))), stock['author'])}
 
     metadata_note = {}
     if (image_primary or not structured.get('license')) and (executable := _exiftool_executable()):

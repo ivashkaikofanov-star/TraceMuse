@@ -2,7 +2,7 @@
 
 import re
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from lxml import etree, html
 
@@ -87,6 +87,26 @@ def _editorial(page_url, page_data, declarations):
                for label in labels)
 
 
+def _stock_credit(page_url, page_data):
+    try:
+        document = html.fromstring(page_data or b'<html></html>')
+    except (ValueError, etree.Error):
+        return ''
+    authors = set()
+    for anchor in document.xpath('//a[contains(@href,"/portfolio/") or contains(@href,"/photographer/")]'):
+        try:
+            profile = urlsplit(urljoin(page_url, anchor.get('href')))
+        except ValueError:
+            continue
+        if profile.hostname != urlsplit(page_url).hostname:
+            continue
+        author = ' '.join(anchor.text_content().split())
+        credit = ' '.join(anchor.getparent().text_content().split())
+        if author and len(author) <= 150 and re.fullmatch(r'(?:credit|author|автор)\s*:\s*' + re.escape(author), credit, re.I):
+            authors.add(author)
+    return next(iter(authors)) if len(authors) == 1 else ''
+
+
 def catalog_conditions(page_url, image_url, page_data, declarations):
     identity = card_identity(page_url)
     if identity is None or identity != media_identity(image_url):
@@ -104,4 +124,5 @@ def catalog_conditions(page_url, image_url, page_data, declarations):
         licence['commercial_allowed'] = False
     return {'source': source.name, 'url': source.terms, 'license': licence, 'asset_id': asset_id,
             'provenance': 'official_catalog', 'evidence_scope': 'Совпадение ID карточки и опубликованного превью',
+            'author': _stock_credit(page_url, page_data) if key in {'istock', 'getty'} else '',
             'notice': 'Проверьте тип лицензии в карточке и оформите её для нужного использования.'}

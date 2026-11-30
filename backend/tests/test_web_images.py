@@ -160,6 +160,18 @@ def test_crop_remains_a_possible_match(tmp_path, monkeypatch):
     assert item['rights']['action'] == 'unverified'
 
 
+def test_animated_comparison_requires_the_complete_file():
+    first = Image.new('RGB', (160, 120), 'orange')
+    animation = []
+    for color in ('green', 'blue'):
+        buffer = BytesIO()
+        first.save(buffer, 'GIF', save_all=True, append_images=[Image.new('RGB', first.size, color)])
+        animation.append(web_images._image(buffer.getvalue()))
+    asset = {'sha256': animation[0]['sha256'], 'frames': 2}
+    assert web_images._match(asset, animation[0], None)[1] == 'bytes'
+    assert web_images._match(asset, animation[1], None) is None
+
+
 def test_provided_links_cover_later_slides_in_batches_and_mark_pending_per_image(tmp_path, monkeypatch):
     _, path = raster(tmp_path)
     original = path.read_bytes()
