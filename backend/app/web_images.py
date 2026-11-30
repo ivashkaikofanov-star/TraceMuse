@@ -117,7 +117,8 @@ def _sample(image):
 def source_visual(asset, report_previews):
     if '_source_visual' not in asset:
         asset['_source_visual'] = (None, None)
-        original = asset.get('_comparison_bytes')
+        image_reader = asset.get('_read_original')
+        original = image_reader() if image_reader else asset.get('_comparison_bytes')
         for data, geometry in ((original, True), (report_previews.get(asset['sha256']), False)):
             if not data:
                 continue
@@ -587,9 +588,11 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
                 for candidate in candidates:
                     for sha in sorted(_comparison_targets(candidate, entry, assets, indexes)):
                         asset = assets[sha]
-                        if sha not in samples:
-                            samples[sha] = source_visual(asset, previews)
-                        match = _match(asset, candidate, *samples[sha])
+                        match = _match(asset, candidate, None)
+                        if not match and not candidate.get('api_sha1'):
+                            if sha not in samples:
+                                samples[sha] = source_visual(asset, previews)
+                            match = _match(asset, candidate, *samples[sha])
                         if not match:
                             continue
                         matched.add(asset.get('id') or sha)

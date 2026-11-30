@@ -13,6 +13,7 @@ import struct
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import ParseError, TreeBuilder
@@ -57,33 +58,52 @@ class ExtractionError(ValueError):
 
 
 class OriginalImages:
-    """Keep encoded originals and bounded verification copies for larger audits."""
+    """Spool encoded images for the duration of one audit and read them on demand."""
 
     def __init__(self):
-        self.data: dict[str, bytes] = {}
-        self.copies: dict[str, bytes] = {}
-        self.remaining = 24 * MIB
-        self.copy_remaining = 10 * MIB
+        self._directory: TemporaryDirectory | None = None
+        self._files: dict[str, Path] = {}
+        self.remaining = MAX_ARCHIVE_OUTPUT
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._files.clear()
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._files
+
+    def get(self, key: str) -> bytes | None:
+        path = self._files.get(key)
+        return path.read_bytes() if path is not None else None
 
     def add(self, key: str, data: bytes) -> None:
-        if key in self.data or key in self.copies:
-            return
         if len(data) <= self.remaining:
-            self.data[key] = data
-            self.remaining -= len(data)
+            self.add_stream(key, io.BytesIO(data))
+
+    def add_stream(self, key: str, stream: BinaryIO) -> None:
+        if key in self._files or self.remaining <= 0:
             return
-        if self.copy_remaining <= 0:
-            return
+        if self._directory is None:
+            self._directory = TemporaryDirectory(prefix='tracemuse-images-')
+        path = Path(self._directory.name) / f'{len(self._files)}.bin'
+        size = 0
         try:
-            with Image.open(io.BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
-                if image.width * image.height > MAX_PIXELS:
-                    return
-                copy = jpeg_preview(normalized(image), 1440, quality=88)
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-            return
-        if len(copy) <= self.copy_remaining:
-            self.copies[key] = copy
-            self.copy_remaining -= len(copy)
+            with path.open('xb') as output:
+                while chunk := stream.read(MIB):
+                    size += len(chunk)
+                    if size > self.remaining:
+                        return
+                    output.write(chunk)
+            self._files[key] = path
+            self.remaining -= size
+        finally:
+            if key not in self._files:
+                path.unlink(missing_ok=True)
 
 
 class Result:
@@ -419,7 +439,8 @@ def _read_html(stream: BinaryIO, result: Result) -> None:
 
 
 def _read_svg(stream: BinaryIO, name: str, result: Result) -> None:
-    root = _xml(_bounded_read(stream, MAX_HTML))
+    data = _bounded_read(stream, MAX_HTML)
+    root = _xml(data)
     if root.tag not in {'svg', '{http://www.w3.org/2000/svg}svg'}:
         raise ExtractionError('XML-файл не содержит корневой элемент SVG.')
     record = {'name': name, 'format': 'SVG', 'sha256': _digest(stream, 'sha256'), 'sha1': _digest(stream, 'sha1')}
@@ -432,6 +453,8 @@ def _read_svg(stream: BinaryIO, name: str, result: Result) -> None:
             result.metadata[key] = _short(value)
     if root.get('viewBox'):
         result.metadata['viewBox'] = _short(root.get('viewBox'))
+    if result.original_images is not None:
+        result.original_images.add(record['sha256'], data)
     result.add_image(record)
     image_number = 0
     for element in root.iter():
@@ -830,8 +853,7 @@ def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, preview
             result.metadata.update({key: record[key] for key in ('width', 'height', 'frames')})
             if original_images is not None:
                 stream.seek(0)
-                if original_images.remaining:
-                    original_images.add(record['sha256'], stream.read(original_images.remaining + 1))
+                original_images.add_stream(record['sha256'], stream)
             result.add_image(record)
         elif kind == 'PDF':
             with apply_configuration(**PDF_LIMITS):

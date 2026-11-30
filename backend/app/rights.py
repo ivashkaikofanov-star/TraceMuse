@@ -6,6 +6,7 @@ import sqlite3
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
+from functools import partial
 from io import BytesIO
 from threading import Lock
 import re
@@ -356,16 +357,16 @@ def _search_variant(asset, originals, previews):
     sha = asset['sha256']
     data = originals.get(sha)
     if not data:
-        return asset.get('_comparison_bytes') or previews.get(sha)
+        return previews.get(sha), 'report_fallback'
     if len(data) <= 4_000_000 and asset.get('format') in {'JPEG', 'PNG', 'WEBP'}:
-        return data
+        return data, 'original'
     try:
         from .extraction import jpeg_preview
 
         with Image.open(BytesIO(data), formats=('JPEG', 'PNG', 'WEBP')) as image:
-            return jpeg_preview(normalized(image), 1280, quality=88)
+            return jpeg_preview(normalized(image), 1280, quality=88), 'search_copy'
     except NETWORK_ERRORS:
-        return previews.get(sha)
+        return previews.get(sha), 'report_fallback'
 
 
 def _search_terms(client, asset, photos, state, terms, budget, limit):
@@ -499,15 +500,16 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
             _outcome(asset, _state(), intended_use, photos.get(asset['sha256']), 'disabled') for asset in assets
         ]}
 
-    originals = original_images.data if original_images is not None else {}
-    copies = original_images.copies if original_images is not None else {}
+    originals = original_images if original_images is not None else {}
     for asset in assets:
         sha = asset['sha256']
-        original = originals.get(sha)
-        copy = copies.get(sha)
-        asset['_comparison_bytes'] = original or copy
-        states[sha]['image_input'] = {'comparison': 'original' if original else 'verification_copy' if copy
-                                     else 'report_only' if sha in photos else 'missing'}
+        if sha in originals:
+            asset['_read_original'] = partial(originals.get, sha)
+        states[sha]['image_input'] = {
+            'comparison': (asset.get('hash_origin') or 'original') if sha in originals
+                          else 'report_only' if sha in photos else 'missing',
+            'original_available': sha in originals and asset.get('hash_origin') != 'pdf_export',
+        }
     read = AuditWeb()
     if image_reference and image_id:
         return _verify_source(assets[0], intended_use, photos, image_reference, read, states[assets[0]['sha256']])
@@ -567,11 +569,9 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                     return
                 variant = None
                 if previews is not None:
-                    variant = _search_variant(asset, originals, previews)
+                    variant, input_kind = _search_variant(asset, originals, previews)
                     if variant:
-                        state['image_input']['search'] = ('original' if variant is originals.get(sha)
-                                                          else 'report_fallback' if variant is photos.get(sha)
-                                                          else 'search_copy')
+                        state['image_input']['search'] = input_kind
                         state['image_input']['search_bytes'] = len(variant)
                         _reverse(asset, variant, photos, state, read, 'yandex')
                         if _confirmed(state['materials']):

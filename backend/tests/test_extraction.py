@@ -1,5 +1,6 @@
 import hashlib
 import io
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -117,6 +118,39 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(result['text'], 'Начальный слайд\nСледующий слайд')
         self.assertEqual(result['metadata']['slides'], 2)
         self.assertEqual(result['images'][0]['location'], 'ppt/media/image1.png')
+
+    def test_pptx_retains_originals_beyond_24_mib_and_cleans_up(self):
+        members = {
+            '[Content_Types].xml': '<Types><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/></Types>',
+            'ppt/presentation.xml': '<presentation/>',
+        }
+        expected = {}
+        for index in range(3):
+            size = (3000, 1000)
+            with Image.frombytes('RGB', size, random.Random(index).randbytes(3 * size[0] * size[1])) as image:
+                output = io.BytesIO()
+                image.save(output, 'PNG', compress_level=0)
+            data = output.getvalue()
+            members[f'ppt/media/image{index}.png'] = data
+            expected[hashlib.sha256(data).hexdigest()] = hashlib.sha1(data).hexdigest()
+        self.assertGreater(sum(len(data) for data in members.values()), 24 * extraction.MIB)
+        self.archive(members)
+        for fail in (False, True):
+            with self.subTest(failure=fail):
+                try:
+                    with extraction.OriginalImages() as originals:
+                        result = extract(self.path, 'slides.pptx', original_images=originals)
+                        spool = Path(originals._directory.name)
+                        self.assertEqual(len(result['images']), 3)
+                        for row in result['images']:
+                            raw = originals.get(row['sha256'])
+                            self.assertEqual(hashlib.sha1(raw).hexdigest(), expected[row['sha256']])
+                            self.assertEqual(row['sha1'], expected[row['sha256']])
+                        if fail:
+                            raise RuntimeError('simulated audit failure')
+                except RuntimeError:
+                    self.assertTrue(fail)
+                self.assertFalse(spool.exists())
 
     def test_zip_keeps_per_member_status_and_never_creates_members(self):
         self.archive({

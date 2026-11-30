@@ -2,7 +2,7 @@ import hashlib
 import json
 import shutil
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -255,13 +255,12 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
             raise ExtractionError('Файл пуст.')
         sha256 = digest.hexdigest()
         previews = {}
-        original_images = OriginalImages() if online_search else None
-        extracted = extract(pending, filename, previews=previews, original_images=original_images)
         reverse_enabled = online_search and reverse_search is not False
-        image_review = review_images(extracted, intended_use, online_search, ai_analysis,
-                                     previews if reverse_enabled else None,
-                                     report_previews=previews, reference=reference, original_images=original_images,
-                                     use_cache=use_cache)
+        with (OriginalImages() if online_search else nullcontext()) as original_images:
+            extracted = extract(pending, filename, previews=previews, original_images=original_images)
+            image_review = review_images(extracted, intended_use, online_search, ai_analysis,
+                                         previews if reverse_enabled else None, report_previews=previews,
+                                         reference=reference, original_images=original_images, use_cache=use_cache)
         sources = search_sources(extracted, sha256, online_search, image_lookup=False)
         legal = check_legal(extracted)
         ai = analyze(extracted, sources, legal, ai_analysis, image_review=image_review)
@@ -310,15 +309,16 @@ def original(audit_id: int):
         yield snapshot, row['filename']
 
 
+@contextmanager
 def _original_images(audit_id):
-    with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
-        path = Path(directory) / 'original'
-        with original(audit_id) as (stream, filename), path.open('wb') as copy:
-            shutil.copyfileobj(stream, copy, CHUNK_SIZE)
-        previews = {}
-        originals = OriginalImages()
-        extracted = extract(path, filename, previews=previews, original_images=originals)
-    return extracted, previews, originals
+    with OriginalImages() as originals:
+        with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
+            path = Path(directory) / 'original'
+            with original(audit_id) as (stream, filename), path.open('wb') as copy:
+                shutil.copyfileobj(stream, copy, CHUNK_SIZE)
+            previews = {}
+            extracted = extract(path, filename, previews=previews, original_images=originals)
+        yield extracted, previews, originals
 
 
 def _image_from_audit(audit_id, image_id):
@@ -336,18 +336,19 @@ def _image_from_audit(audit_id, image_id):
 
 def manual_search_image(audit_id, image_id):
     _, _, previous = _image_from_audit(audit_id, image_id)
-    extracted, previews, originals = _original_images(audit_id)
-    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
-    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
-        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
-    digest = asset['sha256']
-    if data := originals.data.get(digest):
+    with _original_images(audit_id) as (extracted, previews, originals):
+        asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+        if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+            raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+        digest = asset['sha256']
+        data = originals.get(digest)
+    if data:
         try:
             with Image.open(BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
                 return jpeg_preview(normalized(image), 1440, quality=90)
         except READ_ERRORS:
             pass
-    if data := originals.copies.get(digest) or previews.get(digest):
+    if data := previews.get(digest):
         return data
     raise AuditUnavailable('Изображение недоступно для скачивания.')
 
@@ -368,12 +369,12 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
         if urls:
             reference = (linked.get('reference') or 'Ссылки исходной проверки', urls)
 
-    extracted, previews, originals = _original_images(audit_id)
     options = result.get('options') or {}
-    attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
-                             bool(options.get('ai_analysis')), previews, report_previews=previews,
-                             reference=reference, original_images=originals, use_cache=use_cache,
-                             image_id=image_id, image_reference=image_reference)
+    with _original_images(audit_id) as (extracted, previews, originals):
+        attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
+                                 bool(options.get('ai_analysis')), previews, report_previews=previews,
+                                 reference=reference, original_images=originals, use_cache=use_cache,
+                                 image_id=image_id, image_reference=image_reference)
     if not attempts.get('items'):
         raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
     updated = attempts['items'][0]
@@ -415,11 +416,11 @@ def record_source_evidence(audit_id, image_id, photo, document):
         raise AuditUnavailable('Для этого изображения уже подтверждён источник.')
     if not document.startswith(b'%PDF-'):
         raise ExtractionError('Загрузите документ об условиях использования в формате PDF.')
-    extracted, previews, originals = _original_images(audit_id)
-    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
-    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
-        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
-    local = originals.data.get(asset['sha256']) or previews.get(asset['sha256'])
+    with _original_images(audit_id) as (extracted, previews, originals):
+        asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+        if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+            raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+        local = originals.get(asset['sha256']) or previews.get(asset['sha256'])
     if not local:
         raise AuditUnavailable('Изображение недоступно для сверки.')
     try:
