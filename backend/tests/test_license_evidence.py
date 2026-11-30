@@ -72,7 +72,16 @@ def test_exiftool_resolves_local_default_and_path(monkeypatch, tmp_path, configu
     assert license_evidence._exiftool_executable() == (default if expected == 'default-exiftool' else expected)
 
 
-def test_exiftool_uses_linked_rights_statement(monkeypatch):
+@pytest.mark.parametrize(('statement_text', 'licence', 'bound', 'expected'), [
+    ('CC BY 4.0', '', True, 'cc_by'),
+    ('This image is licensed under CC BY 4.0.', '', True, 'cc_by'),
+    (f'Guide to <a href="{CC_BY}">CC BY</a>', '', True, None),
+    ('Copyright Alice', '', True, None),
+    ('Copyright Alice', CC_BY, True, 'cc_by'),
+    ('CC BY 4.0', CC0, True, 'conflict'),
+    ('CC BY 4.0', CC_BY, False, None),
+])
+def test_exiftool_uses_image_bound_rights_statement(monkeypatch, statement_text, licence, bound, expected):
     page = 'https://creator.example.org/photo'
     media = 'https://creator.example.org/media.jpg'
     terms = 'https://creator.example.org/rights'
@@ -81,19 +90,44 @@ def test_exiftool_uses_linked_rights_statement(monkeypatch):
     def run(arguments, **kwargs):
         assert '-XMP-dc:Rights' in arguments and '-XMP-xmpRights:WebStatement' in arguments
         return license_evidence.subprocess.CompletedProcess(arguments, 0,
-            stdout=json.dumps([{'WebStatement': terms, 'Rights': 'Copyright Alice', 'Creator': ['Alice']}]).encode())
+            stdout=json.dumps([{'WebStatement': terms, 'Rights': 'Copyright Alice', 'Creator': ['Alice'],
+                                'License': licence}]).encode())
 
     def read(url, _deadline, _limit):
         if url == media:
             return PublicResponse(url, 'image/jpeg', b'fixture')
         assert url == terms
-        return PublicResponse(url, 'text/html', b'<p>CC BY 4.0</p>')
+        return PublicResponse(url, 'text/html', f'<p>{statement_text}</p>'.encode())
 
     monkeypatch.setattr(license_evidence.subprocess, 'run', run)
-    result = license_evidence.extract_license(page, media, page_data=b'', read=read)
+    result = license_evidence.extract_license(page, media, page_data=b'', read=read, image_on_page=bound)
     assert result['source'] == 'ExifTool · IPTC/XMP'
     assert result['url'] == terms
-    assert not result.get('license')
+    assert ('conflict' if result.get('conflict') else result.get('license', {}).get('kind')) == expected
+    assert result['author'] == 'Alice'
+
+
+def test_metadata_conflicts_and_cannot_grant_rights_via_unrelated_site(monkeypatch):
+    page = 'https://creator.example.org/photo'
+    media = 'https://creator.example.org/media.jpg'
+    monkeypatch.setattr(license_evidence, '_exiftool_executable', lambda: 'exiftool')
+    metadata = {'WebStatement': 'https://other.example.org/terms'}
+    monkeypatch.setattr(license_evidence, '_image_metadata', lambda *_: metadata)
+
+    def unexpected_read(*_):
+        pytest.fail('An unrelated rights page should not be read')
+
+    kwargs = {'page_data': b'', 'image_on_page': True, 'image_data': b'fixture', 'read': unexpected_read}
+    assert 'license' not in license_evidence.extract_license(page, media, **kwargs)
+    metadata['WebStatement'] = CC0
+    assert 'license' not in license_evidence.extract_license(page, media, **kwargs)
+    metadata['License'] = CC0
+    assert 'license' not in license_evidence.extract_license(page, 'https://other.example.org/media.jpg', **kwargs)
+    result = license_evidence.extract_license(page, media, declarations=[('JSON-LD', {'license': CC_BY})], **kwargs)
+    assert result.get('conflict') is True and 'license' not in result
+    result = license_evidence.extract_license(page, media, declarations=[('JSON-LD', {'copyrightNotice': 'Alice'})],
+                                             **kwargs)
+    assert result['license']['kind'] == 'cc0'
 
 
 def test_stock_rules_require_image_and_keep_unsplash_plus_separate():
