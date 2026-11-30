@@ -6,7 +6,7 @@ import socket
 import ssl
 import zlib
 from email.utils import parsedate_to_datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from time import monotonic, time
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.request import getproxies, proxy_bypass
@@ -29,6 +29,7 @@ PROXY_HOSTS = frozenset({
     'gettyimages.com', 'www.gettyimages.com', 'media.gettyimages.com',
     'stock.adobe.com', 'as1.ftcdn.net', 'as2.ftcdn.net',
     'www.artic.edu', 'openaccess-cdn.clevelandart.org', 'cdn.pixabay.com',
+    'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru',
 })
 REDIRECTS = {301, 302, 303, 307, 308}
 HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'gzip, identity'}
@@ -57,6 +58,7 @@ class PublicResponse:
     content_type: str
     data: bytes
     link: str = ''
+    transport: dict = field(default_factory=dict)
 
 
 def public_url(value):
@@ -125,7 +127,8 @@ def _response(status, headers, chunks, deadline, limit):
     if not 200 <= status < 300:
         raise FetchError(f'сайт ответил HTTP {status}',
                          retry_after=(retry_after(headers.get('retry-after', '')) or 30) if status == 429 else 0,
-                         transport={'http': status, 'content_type': headers.get('content-type', '').split(';', 1)[0][:80]})
+                         transport={'http': status, 'content_type': headers.get('content-type', '').split(';', 1)[0][:80],
+                                    'access_challenge': headers.get('cf-mitigated') == 'challenge'})
     length = headers.get('content-length', '')
     if length.isascii() and length.isdecimal() and len(length) < 12 and int(length) > limit:
         raise FetchError('ответ превышает допустимый размер')
@@ -137,7 +140,7 @@ def _response(status, headers, chunks, deadline, limit):
             _body(chunks, deadline, limit, encoding), headers.get('link', ''))
 
 
-def _fetch_direct(parsed, addresses, deadline, limit):
+def _fetch_direct(parsed, addresses, deadline, limit, transport):
     port = 443 if parsed.scheme == 'https' else 80
     target = quote(parsed.path, safe="/%:@!$&'()*+,;=-._~")
     if parsed.query:
@@ -156,63 +159,116 @@ def _fetch_direct(parsed, addresses, deadline, limit):
         # The HTTP Host header and HTTPS SNI still use the publisher's hostname.
         connection._create_connection = lambda *_args: socket.create_connection((address, port), timeout)
         try:
+            started = monotonic()
             connection.connect()
+            transport['connect_seconds'] = round(monotonic() - started, 3)
             remaining = deadline - monotonic()
             if remaining <= 0:
                 raise FetchError('истекло время проверки')
             connection.sock.settimeout(min(settings.web_read_timeout, remaining))
             connection.request('GET', target, headers=HEADERS)
             with connection.getresponse() as response:
+                transport.update(http=response.status, header_seconds=round(monotonic() - started, 3))
                 return _response(response.status, response.headers, iter(lambda: response.read1(32_768), b''),
                                  deadline, limit)
         except ssl.SSLCertVerificationError as exc:
-            raise FetchError('не удалось проверить TLS-сертификат сайта') from exc
+            raise FetchError('не удалось проверить TLS-сертификат сайта', transport={'category': 'tls'}) from exc
+        except ssl.SSLError as exc:
+            raise FetchError('соединение TLS завершилось ошибкой', transport={'category': 'tls'}) from exc
         except (OSError, http.client.HTTPException) as exc:
             last_error = exc
         finally:
             connection.close()
     if isinstance(last_error, TimeoutError):
-        raise FetchError('сайт не ответил вовремя')
-    raise FetchError('не удалось установить соединение с сайтом')
+        raise FetchError('сайт не ответил вовремя', transport={'category': 'timeout'})
+    category = 'connection_reset' if isinstance(last_error, (ConnectionResetError, http.client.RemoteDisconnected)) else 'connect'
+    raise FetchError('не удалось установить соединение с сайтом', transport={'category': category})
+
+
+def _route(parsed):
+    host = parsed.hostname
+    override = settings.web_route_overrides.get(host)
+    if host not in PROXY_HOSTS and override is None:
+        return 'direct', None
+    mode = override or settings.web_route
+    if mode == 'direct':
+        return mode, None
+    if mode == 'system':
+        proxies = getproxies()
+        use_proxy = (proxies.get(parsed.scheme) or proxies.get('all')) and not proxy_bypass(host)
+        return ('system_proxy' if use_proxy else 'direct'), None
+    proxy = settings.web_proxy_url.get_secret_value().strip()
+    schemes = {'http', 'https'} if mode == 'http_proxy' else {'socks5', 'socks5h'}
+    try:
+        value = urlsplit(proxy)
+        if (value.scheme in schemes and value.hostname and value.port is not None
+                and value.path in {'', '/'} and not value.query and not value.fragment):
+            return mode, proxy
+    except ValueError:
+        pass
+    raise FetchError('нет подходящей настройки прокси для выбранного маршрута', transport={'category': 'configuration'})
+
+
+def _fetch_proxy(url, proxy, deadline, limit, transport):
+    remaining = min(settings.web_read_timeout, deadline - monotonic())
+    if remaining <= 0:
+        raise FetchError('истекло время проверки', transport={'category': 'timeout'})
+    timeout = httpx.Timeout(remaining, connect=min(settings.web_connect_timeout, remaining))
+    try:
+        started = monotonic()
+        with httpx.Client(headers=HEADERS, proxy=proxy, follow_redirects=False, timeout=timeout) as client:
+            with client.stream('GET', url) as response:
+                transport.update(http=response.status_code, header_seconds=round(monotonic() - started, 3))
+                return _response(response.status_code, response.headers, response.iter_raw(), deadline, limit)
+    except ImportError as exc:
+        raise FetchError('для SOCKS5 требуется установить зависимости backend', transport={'category': 'configuration'}) from exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        if 'CERTIFICATE_VERIFY_FAILED' in str(exc) or isinstance(exc.__cause__, ssl.SSLError):
+            raise FetchError('не удалось проверить TLS на маршруте прокси', transport={'category': 'tls'}) from exc
+        category = 'timeout' if isinstance(exc, httpx.TimeoutException) else 'connect'
+        raise FetchError('не удалось получить ответ через прокси', transport={'category': category}) from exc
 
 
 def fetch(url, deadline, limit):
+    overall = monotonic()
     for redirects in range(4):
         url = public_url(url)
         if not url:
             raise FetchError('адрес не поддерживается')
         parsed = urlsplit(url)
-        timeout = min(settings.web_read_timeout, deadline - monotonic())
-        if timeout <= 0:
-            raise FetchError('истекло время проверки')
+        if deadline <= monotonic():
+            raise FetchError('истекло время проверки', transport={'category': 'timeout'})
+        transport = {'host': parsed.hostname, 'redirects': redirects}
         try:
-            addresses = _addresses(parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
-        except OSError as exc:
-            raise FetchError('не удалось найти сетевой адрес сайта', transport={'mode': 'dns', 'host': parsed.hostname}) from exc
-        proxy = getproxies()
-        mode = 'direct'
-        try:
-            if parsed.hostname in PROXY_HOSTS and (proxy.get(parsed.scheme) or proxy.get('all')) and not proxy_bypass(parsed.hostname):
-                mode = 'proxy'
-                try:
-                    proxy_timeout = httpx.Timeout(timeout, connect=min(settings.web_connect_timeout, timeout))
-                    with httpx.Client(headers=HEADERS, follow_redirects=False, timeout=proxy_timeout) as client:
-                        with client.stream('GET', url) as response:
-                            result = _response(response.status_code, response.headers, response.iter_raw(), deadline, limit)
-                except (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError):
-                    mode = 'direct_after_network_error'
-                    result = _fetch_direct(parsed, addresses, deadline, limit)
-                except (httpx.HTTPError, httpx.InvalidURL) as exc:
-                    raise FetchError('не удалось установить соединение через прокси') from exc
+            dns = monotonic()
+            try:
+                addresses = _addresses(parsed.hostname, 443 if parsed.scheme == 'https' else 80)
+            except OSError as exc:
+                raise FetchError('не удалось найти сетевой адрес сайта', transport={'category': 'dns'}) from exc
+            transport['dns_seconds'] = round(monotonic() - dns, 3)
+            mode, proxy = _route(parsed)
+            transport['mode'] = mode
+            if mode == 'direct':
+                result = _fetch_direct(parsed, addresses, deadline, limit, transport)
             else:
-                result = _fetch_direct(parsed, addresses, deadline, limit)
+                try:
+                    result = _fetch_proxy(url, proxy, deadline, limit, transport)
+                except FetchError as exc:
+                    if mode != 'system_proxy' or exc.transport.get('category') not in {'connect', 'timeout'}:
+                        raise
+                    transport['mode'] = 'direct_after_network_error'
+                    result = _fetch_direct(parsed, addresses, deadline, limit, transport)
         except FetchError as exc:
-            exc.transport.update(mode=mode, host=parsed.hostname, redirects=redirects)
+            exc.transport = transport | exc.transport | {'total_seconds': round(monotonic() - overall, 3)}
             if parsed.path == '/.within.website':
                 exc.transport['access_challenge'] = True
             raise
         if isinstance(result, tuple):
             content_type, data, link = result
-            return PublicResponse(url, content_type, data, link)
-        url = urljoin(url, result)
+            return PublicResponse(url, content_type, data, link,
+                                  transport | {'total_seconds': round(monotonic() - overall, 3)})
+        redirected = urljoin(url, result)
+        if parsed.scheme == 'https' and urlsplit(redirected).scheme != 'https':
+            raise FetchError('сайт перенаправил на незащищённый адрес', transport=transport | {'category': 'redirect'})
+        url = redirected
     raise FetchError('слишком много переадресаций')

@@ -25,7 +25,7 @@ from PicImageSearch.exceptions import ParsingError
 from .config import BACKEND_DIR, settings
 from .evidence import _plain, _read
 from .license_evidence import host_matches, unsplash_id
-from .public_web import public_url, retry_after
+from .public_web import FetchError, _route, public_url, retry_after
 from .stock_sources import STOCK_SOURCES, card_identity
 
 YANDEX_HOSTS = {'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru'}
@@ -35,6 +35,7 @@ LENS_DIR = BACKEND_DIR / '.venv-lens'
 LENS_WORKER = BACKEND_DIR / 'lens_worker.py'
 MAX_RESULTS = 40
 _RATE_LIMIT = {}
+_COOLDOWN_REASON = {}
 _RATE_LOCK = Lock()
 LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com', 'flickr.com',
                  *(host for source in STOCK_SOURCES.values() for host in sorted(source.hosts) if not host.startswith('www.')))
@@ -189,15 +190,20 @@ async def _yandex_response(response):
 
 
 async def _search_yandex(image_path):
+    try:
+        mode, proxy = _route(urlsplit('https://yandex.ru/'))
+    except FetchError as exc:
+        raise SearchError('not_configured', str(exc), details=exc.transport) from exc
     async with asyncio.timeout(16):
         async with httpx.AsyncClient(timeout=httpx.Timeout(12, connect=4), follow_redirects=True,
+                                     proxy=proxy, trust_env=mode != 'direct',
                                      max_redirects=4, event_hooks={'request': [_yandex_request],
                                                                     'response': [_yandex_response]}) as client:
             try:
                 result = await Yandex(client=client, base_url='https://yandex.ru').search(file=image_path)
             except ParsingError as exc:
                 if "Failed to extract search results" in str(exc):
-                    return []
+                    return [], {'mode': mode}
                 raise SearchError('unavailable', 'Яндекс вернул страницу в неожиданном формате.') from None
     matches = []
     for row in result.raw[:MAX_RESULTS]:
@@ -208,7 +214,7 @@ async def _search_yandex(image_path):
             if description := _plain(row.content, 160):
                 match['description'] = description
             matches.append(match)
-    return _unique(matches)
+    return _unique(matches), {'mode': mode}
 
 
 def _yandex(image_path):
@@ -237,6 +243,7 @@ def _lens(image_path):
         'missing_dependency': 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.',
         'no_usable_results': 'Google Lens вернул только служебные ссылки.',
         'captcha': 'Google Lens запросил капчу.',
+        'access_denied': 'Google Lens ограничил автоматический доступ (HTTP 403).',
         'rate_limited': 'Google Lens ограничил частоту запросов.',
         'network_error': 'Сетевой запрос Google Lens не завершился.',
         'parser_incompatible': 'Карточки источников Google Lens не распознаны до конца ожидания.',
@@ -244,12 +251,15 @@ def _lens(image_path):
     }
     if status in messages:
         reason = 'not_configured' if status == 'missing_dependency' else status
-        raise SearchError(reason, messages[status], details=details)
+        wait = 120 if status in {'certificate_error', 'not_configured', 'missing_dependency', 'access_denied'} else (
+            60 if status in {'rate_limited', 'captcha'} else 0)
+        raise SearchError(reason, messages[status], wait, details=details)
     matches = _unique([_match(row.get('title'), url, row.get('thumbnail'))
                        for row in payload['matches'][:MAX_RESULTS] if isinstance(row, dict)
                        and (url := source_url(row.get('url'), reverse=True))])
     if status == 'found' and not matches:
-        raise SearchError('no_usable_results', 'В выдаче Google Lens не осталось пригодных для проверки страниц.')
+        raise SearchError('no_usable_results', 'В выдаче Google Lens не осталось пригодных для проверки страниц.',
+                          details=details | {'usable': 0, 'returned': len(payload['matches'])})
     return matches, details
 
 
@@ -334,8 +344,9 @@ def _attempt(provider, engine, image_path):
     with _RATE_LOCK:
         if _RATE_LIMIT.get(provider, 0) > monotonic():
             return SearchResult('unavailable', [],
-                                [{'provider': provider, 'status': 'rate_limited',
-                                  'message': 'Ждём окончания ограничения сервиса.'}], provider)
+                                [{'provider': provider, 'status': 'paused',
+                                  'message': 'Повторные запросы временно приостановлены.',
+                                  'details': {'previous_status': _COOLDOWN_REASON.get(provider)}}], provider)
     try:
         result = engine(image_path)
         matches, details = result if isinstance(result, tuple) else (result, {})
@@ -348,6 +359,7 @@ def _attempt(provider, engine, image_path):
         if exc.wait:
             with _RATE_LOCK:
                 _RATE_LIMIT[provider] = monotonic() + exc.wait
+                _COOLDOWN_REASON[provider] = exc.status
         attempt = {'status': exc.status, 'message': str(exc)}
         if exc.details:
             attempt['details'] = exc.details

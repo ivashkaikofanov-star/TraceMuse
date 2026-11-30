@@ -48,7 +48,8 @@ def search(path):
     except ImportError:
         return {'status': 'missing_dependency'}
 
-    details = {'sdk': version('google-lens-pro')}
+    started = monotonic()
+    details = {'sdk': version('google-lens-pro'), 'stage': 'browser_launch'}
     # The parent terminates the whole invocation at its configured time limit.
     budget = min(90, max(20, int(os.environ.get('TRACEMUSE_LENS_BUDGET', '45'))))
     deadline = monotonic() + budget - 3
@@ -64,13 +65,14 @@ def search(path):
         for extract in (LensParser.extract_from_dom_cards, LensParser.extract_from_af_init,
                         LensParser.extract_from_raw_html_regex):
             for card in extract(html):
-                if _is_publisher_link(card.link) and card.title.strip() and card.thumbnail:
+                if _is_publisher_link(card.link):
                     found.setdefault(card.link, card)
                 else:
                     if len(discarded) < 200:
                         discarded.add(card.link)
         saw_empty |= bool(re.search(r'>\s*(?:No (?:visual )?matches found|No results found|'
                                     r'Ничего не найдено|Совпадений не найдено)\s*[.!]?\s*<', html, flags=re.I))
+        details['publisher_records'] = max(details.get('publisher_records', 0), len(found))
         return list(found.values()), LensParser.extract_knowledge_graph(html)
 
     class PublisherLensScraper(LensScraper):
@@ -80,6 +82,24 @@ def search(path):
                 browser = page.context.browser
                 if browser is not None:
                     details['browser'] = browser.version
+                details['stage'] = 'start_page'
+
+                def observe_request(request):
+                    parsed = urlsplit(request.url)
+                    if parsed.hostname in {'www.google.com', 'lens.google.com'} and 'upload' in parsed.path:
+                        details['stage'] = 'upload'
+
+                def observe_response(response):
+                    parsed = urlsplit(response.url)
+                    if (parsed.hostname in {'www.google.com', 'lens.google.com'}
+                            and (response.request.resource_type == 'document' or 'upload' in parsed.path)):
+                        details['http_status'] = response.status
+                        details['host'] = parsed.hostname
+                        if response.status in {403, 429}:
+                            details['access_status'] = response.status
+
+                page.on('request', observe_request)
+                page.on('response', observe_response)
                 yield page
 
         @staticmethod
@@ -87,13 +107,17 @@ def search(path):
             # The SDK's default DOM render timeout is shorter than the time
             # some uploads need. Use the remainder of the shared budget.
             remaining_ms = max(0, (deadline - monotonic()) * 1000)
+            details['stage'] = 'publisher_cards'
+            details['result_page'] = 'vsrid=' in page.url
+            if details.get('access_status'):
+                raise LensNetworkError('Google Lens denied access')
             return _wait_for_publisher_matches(page, remaining_ms, UPLOAD_POLL_INTERVAL_MS, parse_publisher_cards)
 
     browser = os.environ.get('TRACEMUSE_LENS_BROWSER')
     config = LensConfig(use_saved_session=False, headless=True, timeout=max(8, min(18, budget // 3)),
                         executable_path=browser)
     try:
-        result = PublisherLensScraper(config=config).search_file(path)
+        result = PublisherLensScraper(config=config)._search_image_in_browser(path.read_bytes())
     except LensRateLimitError as exc:
         message = str(exc).lower()
         status = 'captcha' if any(word in message for word in ('captcha', 'unusual traffic', '/sorry/')) else 'rate_limited'
@@ -103,6 +127,10 @@ def search(path):
             status = 'captcha'
         elif 'err_cert_' in message or 'certificate_verify_failed' in message:
             status = 'certificate_error'
+        elif details.get('access_status') == 403:
+            status = 'access_denied'
+        elif details.get('access_status') == 429:
+            status = 'rate_limited'
         elif 'executable doesn\'t exist' in message or 'install chromium' in message or 'playwright install' in message:
             status = 'not_configured'
         elif isinstance(exc, LensNetworkError) or 'err_connection_' in message or 'timeout' in message:
@@ -115,8 +143,9 @@ def search(path):
         matches = [{'title': item.title, 'url': item.link, 'thumbnail': item.thumbnail}
                    for item in result.visual_matches[:40]]
         status = 'found' if matches else 'no_results' if saw_empty else 'parser_incompatible'
-        return {'status': status, 'matches': matches, 'details': {**details, 'discarded': len(discarded)}}
-    return {'status': status, 'details': details}
+        return {'status': status, 'matches': matches, 'details': {**details, 'discarded': len(discarded),
+                                                                  'seconds': round(monotonic() - started, 3)}}
+    return {'status': status, 'details': {**details, 'seconds': round(monotonic() - started, 3)}}
 
 
 if __name__ == '__main__':

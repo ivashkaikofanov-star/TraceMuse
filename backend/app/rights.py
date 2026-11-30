@@ -4,13 +4,13 @@ import base64
 import json
 import sqlite3
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import UTC, datetime
 from functools import partial
 from io import BytesIO
 from threading import Lock
 import re
-from time import monotonic, time
+from time import monotonic, sleep, time
 from urllib.parse import quote, unquote, urlsplit
 
 import httpx
@@ -76,31 +76,72 @@ class AuditWeb:
         self.order = deque()
         self.size = 0
         self.blocked = {}
+        self.failures = {}
+        self.pending = {}
         self.catalog_paused = {}
         self.lock = Lock()
 
     def __call__(self, url, deadline, limit):
         host = urlsplit(url).hostname
+        key = url, limit
         with self.lock:
-            if self.blocked.get(host, 0) > monotonic():
-                raise FetchError('сайт ограничил частоту запросов (HTTP 429)')
             if (cached := self.entries.get(url)) and len(cached.data) <= limit:
                 return cached
+            blocked = self.blocked.get(host)
+            if blocked and blocked[0] > monotonic():
+                raise FetchError(blocked[1], transport={'host': host, 'category': 'cooldown'})
+            pending = self.pending.get(key)
+            if pending is None:
+                self.pending[key] = future = Future()
+        if pending is not None:
+            try:
+                return pending.result(timeout=max(0, deadline - monotonic()))
+            except TimeoutError as exc:
+                raise FetchError('истекло время ожидания общего запроса', transport={'category': 'timeout'}) from exc
         try:
-            reply = web_images.fetch(url, deadline, limit)
-        except FetchError as exc:
-            if exc.retry_after:
-                with self.lock:
-                    self.blocked[host] = monotonic() + exc.retry_after
+            reply = self._request(url, deadline, limit)
+            with self.lock:
+                self.failures.pop(host, None)
+                if url not in self.entries:
+                    while self.order and self.size + len(reply.data) > 24 * 1024 * 1024:
+                        self.size -= len(self.entries.pop(self.order.popleft()).data)
+                    self.entries[url] = reply
+                    self.order.append(url)
+                    self.size += len(reply.data)
+            future.set_result(reply)
+            return reply
+        except BaseException as exc:
+            if isinstance(exc, FetchError):
+                self._pause_after_error(host, exc)
+            future.set_exception(exc)
             raise
+        finally:
+            with self.lock:
+                self.pending.pop(key, None)
+
+    @staticmethod
+    def _transient(error):
+        return (error.transport.get('category') in {'connect', 'timeout', 'connection_reset'}
+                or error.transport.get('http') in {502, 503, 504})
+
+    def _request(self, url, deadline, limit):
+        try:
+            return web_images.fetch(url, deadline, limit)
+        except FetchError as exc:
+            if not self._transient(exc) or exc.retry_after or deadline - monotonic() < 1:
+                raise
+            sleep(0.2)
+            return web_images.fetch(url, deadline, limit)
+
+    def _pause_after_error(self, host, exc):
         with self.lock:
-            if url not in self.entries:
-                while self.order and self.size + len(reply.data) > 24 * 1024 * 1024:
-                    self.size -= len(self.entries.pop(self.order.popleft()).data)
-                self.entries[url] = reply
-                self.order.append(url)
-                self.size += len(reply.data)
-        return reply
+            if exc.retry_after:
+                self.blocked[host] = monotonic() + exc.retry_after, str(exc)
+            elif self._transient(exc):
+                self.failures[host] = self.failures.get(host, 0) + 1
+                if self.failures[host] == 3:
+                    self.blocked[host] = monotonic() + 45, 'проверка сайта приостановлена после сетевых ошибок'
+                    self.failures.pop(host)
 
 
 def _terms(text: str) -> set[str]:
@@ -439,6 +480,8 @@ def _verify_catalog_material(asset, photos, state, material, deadline, read):
             page['transport'] = exc.transport
         return False
     page.update(status='checked', media_checked=1)
+    if media.transport:
+        page['transport'] = media.transport
     if not match:
         return False
     _, kind, description = match

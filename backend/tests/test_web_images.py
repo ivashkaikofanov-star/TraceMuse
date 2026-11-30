@@ -201,7 +201,7 @@ def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
         ip = '93.184.216.34' if name == 'public.example.org' else '127.0.0.1'
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, 443))]
 
-    def connect(parsed, addresses, _deadline, _limit):
+    def connect(parsed, addresses, _deadline, _limit, _transport):
         assert parsed.hostname == 'public.example.org'
         assert addresses == ['93.184.216.34']
         return 'https://redirect.example.org/somewhere'
@@ -210,6 +210,51 @@ def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
     monkeypatch.setattr(public_web, '_fetch_direct', connect)
     with pytest.raises(FetchError, match='публичной сети'):
         public_web.fetch('https://public.example.org/', monotonic() + 5, 500)
+
+
+def test_configured_proxy_reports_route_without_credentials(monkeypatch):
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(public_web.settings, 'web_route', 'http_proxy')
+    monkeypatch.setattr(public_web.settings, 'web_proxy_url', SecretStr('http://alice:private@proxy.example.org:3128'))
+    monkeypatch.setattr(public_web, '_addresses', lambda *_: ['93.184.216.34'])
+    requests = []
+
+    def proxy(url, proxy_url, _deadline, _limit, transport):
+        assert url == 'https://commons.wikimedia.org/wiki/File:Test.jpg'
+        assert proxy_url.endswith('proxy.example.org:3128')
+        requests.append(url)
+        transport.update(http=200, header_seconds=0.1)
+        return 'text/html', b'fixture', ''
+
+    monkeypatch.setattr(public_web, '_fetch_proxy', proxy)
+    response = public_web.fetch('https://commons.wikimedia.org/wiki/File:Test.jpg', monotonic() + 5, 500)
+    assert requests and response.transport['mode'] == 'http_proxy' and response.transport['http'] == 200
+    assert 'private' not in str(response.transport)
+
+
+def test_https_redirect_cannot_downgrade(monkeypatch):
+    monkeypatch.setattr(public_web, '_addresses', lambda *_: ['93.184.216.34'])
+    monkeypatch.setattr(public_web, '_fetch_direct', lambda *_: 'http://example.org/card')
+    with pytest.raises(FetchError, match='незащищённый адрес'):
+        public_web.fetch('https://example.org/card', monotonic() + 5, 500)
+
+
+def test_audit_respects_retry_after_and_does_not_retry_access_denied(monkeypatch):
+    calls = []
+
+    def fetch(url, *_):
+        calls.append(url)
+        if url.endswith('limit'):
+            raise FetchError('HTTP 429', retry_after=60, transport={'http': 429})
+        raise FetchError('HTTP 403', transport={'http': 403})
+
+    monkeypatch.setattr(web_images, 'fetch', fetch)
+    read = rights.AuditWeb()
+    for suffix, expected in [('denied', 'HTTP 403'), ('limit', 'HTTP 429'), ('next', 'HTTP 429')]:
+        with pytest.raises(FetchError, match=expected):
+            read('https://example.org/' + suffix, monotonic() + 5, 1000)
+    assert calls == ['https://example.org/denied', 'https://example.org/limit']
 
 
 @pytest.mark.parametrize('yandex_available', [True, False])

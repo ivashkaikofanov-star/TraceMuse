@@ -86,9 +86,16 @@ class ImagePage(HTMLParser):
             self.anchor = attrs.get('href') or ''
             self.anchor_text = ''
         if tag == 'img' and len(self.photos) < 12:
-            value = attrs.get('src') or attrs.get('data-src') or ''
-            if value and not value.startswith('data:'):
-                self.photos.append(value)
+            values = [attrs.get(field) for field in ('data-src', 'data-original', 'data-lazy-src', 'src')]
+            srcset = attrs.get('srcset') or attrs.get('data-srcset') or ''
+            if srcset and not srcset.lstrip().startswith('data:'):
+                variants = [item.split() for item in srcset.split(',')[:8] if item.strip()]
+                values.extend(item[0] for item in reversed(variants[-3:]))
+            for value in values:
+                if value and not value.lower().startswith('data:') and value not in self.photos:
+                    self.photos.append(value)
+                if len(self.photos) == 12:
+                    break
 
 
     def handle_data(self, data):
@@ -432,6 +439,7 @@ def _inspect(target, deadline, read, hints, target_only=False):
     pending = [(target, 0, False)]
     visited = set()
     source_failures = []
+    root_transport = {}
     while pending and len(visited) < 5 and monotonic() < deadline:
         url, depth, stock = pending.pop(0)
         identity = source_key(url)
@@ -440,6 +448,8 @@ def _inspect(target, deadline, read, hints, target_only=False):
         visited.add(identity)
         try:
             response = read(url, deadline, MAX_DOWNLOAD)
+            if not depth:
+                root_transport = response.transport
             if stock and identity != source_key(response.url):
                 raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
             if identity[0] == 'stock_card' and source_key(response.url) != identity:
@@ -484,6 +494,8 @@ def _inspect(target, deadline, read, hints, target_only=False):
              'media_checked': sum(bool(candidate.get('primary_media')) for candidate in candidates)}
     if source_failures:
         check['source_failures'] = source_failures
+    if root_transport:
+        check['transport'] = root_transport
     return candidates, check
 
 
