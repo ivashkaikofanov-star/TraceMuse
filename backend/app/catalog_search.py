@@ -3,6 +3,7 @@
 import json
 import re
 from datetime import UTC, datetime
+from time import monotonic
 from urllib.parse import urlsplit
 
 from . import pixabay
@@ -15,6 +16,8 @@ from .stock_api import adobe_stock, pexels
 OPENVERSE_URL = 'https://api.openverse.org/v1/images/'
 ARTIC_API = 'https://api.artic.edu/api/v1/artworks/search'
 CLEVELAND_API = 'https://openaccess-api.clevelandart.org/api/artworks/'
+MET_SEARCH = 'https://collectionapi.metmuseum.org/public/collection/v1.1/search'
+MET_OBJECTS = 'https://collectionapi.metmuseum.org/public/collection/v1/objects'
 CC0 = 'https://creativecommons.org/publicdomain/zero/1.0/'
 
 
@@ -101,6 +104,38 @@ def art_institute(client, deadline, term):
     return candidates
 
 
+def met_museum(client, deadline, term):
+    query = {'q': term, 'limit': 3, 'hasImages': 'true'}
+    payload = json.loads(_read(client, MET_SEARCH, query, deadline, 100_000))
+    ids = payload.get('objectIDs') if isinstance(payload, dict) else None
+    if ids is None:
+        return []
+    if not isinstance(ids, list):
+        raise ValueError('Неверный формат ответа The Met')
+    candidates = []
+    for identifier in ids[:3]:
+        if monotonic() >= deadline:
+            break
+        if not isinstance(identifier, int) or identifier <= 0:
+            continue
+        endpoint = f'{MET_OBJECTS}/{identifier}'
+        row = json.loads(_read(client, endpoint, None, deadline, 350_000))
+        if not isinstance(row, dict) or row.get('objectID') != identifier or row.get('isPublicDomain') is not True:
+            continue
+        card = public_url(row.get('objectURL'))
+        preview = public_url(row.get('primaryImageSmall'))
+        if not card or not preview:
+            continue
+        c, p = urlsplit(card), urlsplit(preview)
+        if (c.scheme != 'https' or p.scheme != 'https' or c.hostname != 'www.metmuseum.org'
+                or c.path != f'/art/collection/search/{identifier}' or p.hostname != 'images.metmuseum.org'
+                or not p.path.startswith('/CRDImages/')):
+            continue
+        candidates.append(_museum_row(_plain(row.get('title'), 180), card, preview, _plain(row.get('artistDisplayName'), 160),
+                                      identifier, 'The Metropolitan Museum of Art', endpoint))
+    return candidates
+
+
 def pixabay_search(client, deadline, term):
     results = []
     for row in pixabay.lookup(client, deadline, term=term):
@@ -117,6 +152,7 @@ def catalog_adapters():
     return {name: search for name, search, enabled in (
         ('SearXNG', searxng, bool(settings.searxng_url)),
         ('Cleveland Museum of Art', cleveland, settings.museum_search),
+        ('The Metropolitan Museum of Art', met_museum, settings.museum_search),
         ('Art Institute of Chicago', art_institute, settings.museum_search),
         ('Openverse', openverse, settings.openverse_search),
         ('Pixabay API', pixabay_search, bool(settings.pixabay_api_key.get_secret_value())),

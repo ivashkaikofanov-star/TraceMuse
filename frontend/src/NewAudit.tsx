@@ -15,7 +15,8 @@ const progressPhases: Record<string, string> = {
 }
 const imageStages: Record<string, string> = {
   cache: 'Кеш', metadata: 'Метаданные', commons: 'Wikimedia Commons', ocr: 'OCR', yandex: 'Яндекс',
-  text: 'Поиск по тексту', catalogs: 'Каталоги', adobe: 'Adobe Stock', lens: 'Google Lens', ai: 'Поиск по запросам ИИ',
+  text: 'Поиск по тексту', catalogs: 'Каталоги', adobe: 'Adobe Stock', lens: 'Google Lens',
+  saucenao: 'SauceNAO', ai: 'Поиск по запросам ИИ',
 }
 
 export function AuditConsent({ value, onChange, disabled = false }: {
@@ -47,7 +48,7 @@ export function AuditConsent({ value, onChange, disabled = false }: {
     <label className="consent-choice">
       <input type="checkbox" checked={value.reverse_search ?? value.online_search} disabled={!value.online_search} onChange={event => onChange({ ...value, reverse_search: event.target.checked })} />
       <ScanLine size={18} />
-      <span><strong>Обратный поиск изображений</strong><small>Отправляет изображения или их уменьшенные копии в Яндекс, Google Lens и Adobe Stock при включённом поиске Adobe.</small>
+      <span><strong>Обратный поиск изображений</strong><small>Отправляет изображения или уменьшенные копии в Яндекс, Google Lens и подключённые Adobe Stock или SauceNAO.</small>
       </span>
     </label>
     {provider?.configured && <label className="consent-choice">
@@ -82,10 +83,13 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
   useEffect(() => {
     mounted.current = true
     const leaving = () => { mounted.current = false }
+    const returning = () => { mounted.current = true }
     window.addEventListener('pagehide', leaving)
+    window.addEventListener('pageshow', returning)
     return () => {
       leaving()
       window.removeEventListener('pagehide', leaving)
+      window.removeEventListener('pageshow', returning)
     }
   }, [])
 

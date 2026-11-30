@@ -69,3 +69,19 @@ def test_searxng_only_supplies_public_leads(monkeypatch):
     assert catalog_search.searxng(None, monotonic() + 4, 'photo credit') == [
         {'url': 'https://example.org/photography/123', 'title': 'Photo'},
     ]
+
+
+def test_met_uses_current_search_and_binds_object_id_to_image(monkeypatch):
+    def read(_client, url, params, *_):
+        if url == catalog_search.MET_SEARCH:
+            assert '/v1.1/search' in url and params['limit'] == 3
+            data = {'objectIDs': [123, 124]}
+        else:
+            data = {'objectID': 123, 'isPublicDomain': True, 'objectURL': 'https://www.metmuseum.org/art/collection/search/123',
+                    'primaryImageSmall': 'https://images.metmuseum.org/CRDImages/example/photo.jpg', 'title': 'Fixture'}
+        return json.dumps(data).encode()
+
+    monkeypatch.setattr(catalog_search, '_read', read)
+    item, = catalog_search.met_museum(None, monotonic() + 3, 'Fixture')
+    assert item['official_material']['asset_id'] == '123'
+    assert item['official_material']['license']['kind'] == 'cc0'

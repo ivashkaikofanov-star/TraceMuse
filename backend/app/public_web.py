@@ -29,6 +29,7 @@ PROXY_HOSTS = frozenset({
     'gettyimages.com', 'www.gettyimages.com', 'media.gettyimages.com',
     'stock.adobe.com', 'as1.ftcdn.net', 'as2.ftcdn.net',
     'www.artic.edu', 'openaccess-cdn.clevelandart.org', 'cdn.pixabay.com',
+    'images.metmuseum.org',
     'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru',
 })
 REDIRECTS = {301, 302, 303, 307, 308}

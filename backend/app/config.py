@@ -26,6 +26,7 @@ class Settings(BaseSettings):
     web_route: WebRoute = 'system'
     web_route_overrides: dict[str, WebRoute] = Field(default_factory=dict)
     web_proxy_url: SecretStr = SecretStr('')
+    linked_search_max_seconds: int = Field(360, ge=20, le=900)
     lens_timeout_seconds: int = Field(45, ge=20, le=90)
     openverse_search: bool = True
     museum_search: bool = True
@@ -40,6 +41,7 @@ class Settings(BaseSettings):
     pexels_api_key: SecretStr = SecretStr("")
     adobe_stock_api_key: SecretStr = SecretStr("")
     adobe_stock_visual_search: bool = False
+    saucenao_api_key: SecretStr = SecretStr("")
     deepseek_api_key: SecretStr = SecretStr("")
     deepseek_model: str = "deepseek-flash"
     legal_snapshot_path: str = ""

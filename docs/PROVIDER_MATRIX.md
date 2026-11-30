@@ -9,6 +9,7 @@ API поиска возвращает кандидатов. Для устано�
 | [Google Lens](https://lens.google.com/) | Опциональный Chromium, отдельный SDK. Обратный поиск | Chromium 156 и SDK 0.2.0 в текущей Cloud-среде остановились на TLS. Аудиты №37 и №38 также не получили пригодных результатов |
 | [Openverse](https://api.openverse.org/v1/) | Публичный текстовый индекс. Переход к карточке провайдера | Запрос текущего Cloud получил HTTP 403. Публичный API почти без настройки, возможны квоты; результат из индекса требует сверки |
 | [Cleveland Museum of Art](https://www.clevelandart.org/open-access-api) | Без ключа. Текст, ID, автор, привязанное к записи превью, явный CC0 | Живой контроль: Water Lilies (Agapanthus), accession 1960.81, совпадение SHA-256, решение CC0 |
+| [The Met](https://metmuseum.github.io/) | Без ключа. Постраничный поиск v1.1, карточка по ID, автор и превью Open Access | Живой контроль Washington Crossing the Delaware №11417 подтвердил SHA-256 и CC0 |
 | [Art Institute of Chicago](https://api.artic.edu/docs/) | Без ключа. Текст, открытая запись, изображение IIIF | Контракт реализован. API Cloud ответил HTTP 403 |
 | [SearXNG](https://docs.searxng.org/dev/search_api.html) | Необязательный свой экземпляр с включённым JSON. Текст и операторы сайта | Протестирован контракт. Доступ и квоты определяют владелец экземпляра и включённые системы |
 | [Pixabay](https://pixabay.com/api/docs/) | Необязательный ключ. Официальное превью, карточка и поиск | Требует суточного кеша запросов. Пропускается при отключении кеша. Проверен на fixtures |
@@ -16,7 +17,8 @@ API поиска возвращает кандидатов. Для устано�
 | [Adobe Stock](https://developer.adobe.com/stock/docs/) | Необязательный ключ приложения. Текст, ID, автор, превью, опциональный поиск по изображению | Контракт ID проверен. Живой тест требует ключа. Без OAuth API не сообщает приобретённый статус. Некоторые редакционные и бесплатные материалы скрыты из API |
 | Bright Data | Существующая необязательная коммерческая настройка | Не входит в бесплатный маршрут |
 | [Bing Visual Search](https://learn.microsoft.com/lifecycle/announcements/bing-search-api-retirement) | Прежний API выведен из эксплуатации | Действующей интеграции нет |
-| [SauceNAO](https://saucenao.com/status.html), [IQDB](https://iqdb.org/), [Ascii2D](https://ascii2d.net/) | Индексы иллюстраций и аниме | Нет интеграции и измерения добавочной полноты на контрольном наборе |
+| [SauceNAO](https://saucenao.com/status.html) | Опциональный ключ, обратный поиск, специализированные индексы иллюстраций и аниме | Контракт протестирован. Живой тест требует ключа. Ссылки проверяет обычный верификатор |
+| [IQDB](https://iqdb.org/), [Ascii2D](https://ascii2d.net/) | Индексы иллюстраций и аниме | Нет интеграции и измерения добавочной полноты на контрольном наборе |
 | [TinEye](https://services.tineye.com/TinEyeAPI), Baidu Images, Copyseeker | Веб-поиск; программный доступ к TinEye через коммерческий API | Нет интеграции. Для Baidu и Copyseeker условия актуального программного доступа требуют отдельной проверки |
 
 ## Проверка опубликованных карточек
@@ -36,7 +38,7 @@ API поиска возвращает кандидатов. Для устано�
 
 | Группа | Проверяемые направления |
 | --- | --- |
-| Официальные API | [Europeana](https://api.europeana.eu/en), [Smithsonian](https://www.si.edu/openaccess/devtools), [Library of Congress](https://www.loc.gov/apis/), [NASA](https://images.nasa.gov/docs/images.nasa.gov_api_docs.pdf), [The Met](https://metmuseum.github.io/), [Unsplash](https://unsplash.com/documentation), Flickr и [Harvard Art Museums](https://github.com/harvardartmuseums/api-docs). Проверить доступность, ключи и связь прав с конкретным изображением при интеграции |
+| Официальные API | [Europeana](https://api.europeana.eu/en), [Smithsonian](https://www.si.edu/openaccess/devtools), [Library of Congress](https://www.loc.gov/apis/), [NASA](https://images.nasa.gov/docs/images.nasa.gov_api_docs.pdf), [Unsplash](https://unsplash.com/documentation), Flickr и [Harvard Art Museums](https://github.com/harvardartmuseums/api-docs). Проверить доступность, ключи и связь прав с конкретным изображением при интеграции |
 | Профессиональные фотобанки | Shutterstock, Alamy, Depositphotos, Dreamstime, 123RF, agefotostock, Stocksy, Pond5, Envato Elements, Storyblocks, Bigstock, Can Stock Photo, Westend61, Cavan Images, Image Source, Science Photo Library, Bridgeman Images, Magnum Photos, Robert Harding, EyeEm, Foap, Offset, StockFood, Nature Picture Library, Minden Pictures. Пока только универсальный проверяющий механизм для доступной карточки |
 | Агентства и архивы | Агентство Москва, Интерпресс, Коммерсантъ Фото, AP Images, AFP Forum, EPA Images, picture alliance, dpa, Anadolu Agency, Xinhua, Zuma Press, SIPA Press и Newscom. Проверить действующие сервисы, условия API и типы редакционных материалов |
 | Бесплатные каталоги | PxHere, StockSnap, Burst, Kaboompics, Picjumbo, Reshot, Gratisography, Life of Pix, ISO Republic, Negative Space, Rawpixel, PublicDomainPictures, FreeImages, Morguefile, Freerange Stock, Foodiesfeed, SplitShire, Skitterphoto, Picography. Карточки можно проверять универсальным механизмом при наличии доказательств |

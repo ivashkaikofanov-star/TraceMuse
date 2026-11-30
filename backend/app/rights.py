@@ -150,6 +150,8 @@ def _terms(text: str) -> set[str]:
 
 def _meaningful(text: str) -> str:
     text = re.sub(r'https?://\S+', ' ', text).replace('_', ' ')
+    text = re.sub(r'(?i)^(?:file|файл):\s*|\s*[-–|]\s*(?:Wikimedia Commons|Wikimedia)$', '', text)
+    text = re.sub(r'(?i)\.(?:jpe?g|png|webp|gif|svg)(?=\s|$)', '', text)
     text = re.sub(r'\(\d+\)', ' ', text)
     return ' '.join(text.split())[:100] if _terms(text) else ''
 
@@ -279,7 +281,7 @@ def _metadata(asset, originals, executable, deadline, state, previews, read):
 def _indexed_source(media_url):
     parsed = urlsplit(media_url)
     path = unquote(parsed.path)
-    if parsed.hostname in web_images.STOCK_CDNS and web_images._stock_card(media_url):
+    if web_images._stock_card(media_url):
         # The media URL itself lets the verifier record which file was matched
         # and whether the provider's corresponding card is available.
         return media_url
@@ -676,6 +678,9 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
     urls = [{'url': url, 'slides': slides.get(url, [])} for url in extraction.get('links', [])]
     if reference:
         urls.extend(reference[1])
+    if image_id and assets[0]['slides']:
+        urls = [row for row in urls if isinstance(row, str) or not row.get('slides')
+                or assets[0]['slides'].intersection(row['slides'])]
     link_started = monotonic()
     linked, findings = web_images.compare_links(assets, urls, photos, read=read, on_progress=progress.links if progress else None)
     linked['seconds'] = round(monotonic() - link_started, 3)
@@ -789,6 +794,12 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                     _reverse(asset, variant, photos, state, read, 'lens')
                     if _confirmed(state['materials']):
                         state['resolution'] = 'lens'
+                        return
+                    if settings.saucenao_api_key.get_secret_value():
+                        stage('saucenao')
+                        _reverse(asset, variant, photos, state, read, 'saucenao')
+                        if _confirmed(state['materials']):
+                            state['resolution'] = 'saucenao'
             finally:
                 stage(None)
                 state['seconds'] = round(monotonic() - started, 2)

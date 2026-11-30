@@ -137,6 +137,25 @@ def test_lens_collects_late_publisher_cards(monkeypatch):
     assert len(page.waits) == 3
 
 
+def test_saucenao_returns_only_public_candidates_and_sanitized_quota(monkeypatch, tmp_path):
+    photo = tmp_path / 'image.jpg'
+    photo.write_bytes(b'preview-image')
+    monkeypatch.setattr(settings, 'saucenao_api_key', SecretStr('private-fixture-key'))
+
+    def provider(request):
+        assert str(request.url) == reverse_search.SAUCENAO_URL and request.method == 'POST'
+        assert b'private-fixture-key' in request.read()
+        return httpx.Response(200, json={'header': {'status': 0, 'short_remaining': 3}, 'results': [
+            {'header': {'thumbnail': MATCH['thumbnail']}, 'data': {'ext_urls': [MATCH['url'], 'http://127.0.0.1/foo'],
+                                                                    'title': MATCH['title']}},
+        ]})
+
+    client = httpx.Client
+    monkeypatch.setattr(reverse_search.httpx, 'Client', lambda **options:
+                        client(transport=httpx.MockTransport(provider), **options))
+    assert reverse_search._saucenao(photo) == ([MATCH], {'short_remaining': 3})
+
+
 def test_bright_data_reuses_session_for_local_upload_and_result(monkeypatch, tmp_path):
     photo = tmp_path / 'preview.jpg'
     photo.write_bytes(b'preview-image')

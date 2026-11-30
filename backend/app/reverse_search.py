@@ -30,7 +30,8 @@ from .stock_sources import STOCK_SOURCES, card_identity
 
 YANDEX_HOSTS = {'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru'}
 LENS_HOSTS = {'lens.google.com', 'www.google.com', 'google.com'}
-NAMES = {'yandex': 'Яндекс', 'lens': 'Google Lens', 'bright_data': 'Bright Data'}
+NAMES = {'yandex': 'Яндекс', 'lens': 'Google Lens', 'saucenao': 'SauceNAO', 'bright_data': 'Bright Data'}
+SAUCENAO_URL = 'https://saucenao.com/search.php'
 LENS_DIR = BACKEND_DIR / '.venv-lens'
 LENS_WORKER = BACKEND_DIR / 'lens_worker.py'
 MAX_RESULTS = 40
@@ -263,6 +264,50 @@ def _lens(image_path):
     return matches, details
 
 
+def _saucenao(image_path):
+    key = settings.saucenao_api_key.get_secret_value().strip()
+    if not key:
+        raise SearchError('not_configured', 'Для SauceNAO нужен ключ API.')
+    mime = mimetypes.guess_type(image_path.name)[0] or 'image/jpeg'
+    with httpx.Client(timeout=httpx.Timeout(12, connect=4), follow_redirects=False) as client, image_path.open('rb') as image:
+        fields = {'api_key': key, 'output_type': '2', 'numres': '8', 'db': '999'}
+        with client.stream('POST', SAUCENAO_URL, data=fields, files={'file': (image_path.name, image, mime)}) as response:
+            status = response.status_code
+            if status == 429:
+                raise SearchError('rate_limited', 'SauceNAO ограничил частоту запросов.',
+                                  retry_after(response.headers.get('Retry-After', '')) or 60)
+            if status == 403:
+                raise SearchError('access_denied', 'SauceNAO отклонил запрос (HTTP 403).', 120)
+            if status != 200:
+                raise SearchError('unavailable', f'SauceNAO ответил HTTP {status}.')
+            body = bytearray()
+            for chunk in response.iter_bytes(32_768):
+                if len(body) + len(chunk) > 500_000:
+                    raise SearchError('unavailable', 'Ответ SauceNAO превысил допустимый размер.')
+                body.extend(chunk)
+    payload = json.loads(body)
+    header, rows = payload.get('header'), payload.get('results')
+    if not isinstance(header, dict):
+        raise SearchError('parser_incompatible', 'SauceNAO вернул ответ в неожиданном формате.')
+    if header.get('status') != 0:
+        limited = header.get('short_remaining') == 0 or header.get('long_remaining') == 0
+        raise SearchError('rate_limited' if limited else 'unavailable', 'SauceNAO не выполнил поиск.', 60 if limited else 0)
+    if not isinstance(rows, list):
+        raise SearchError('parser_incompatible', 'SauceNAO не вернул список результатов.')
+    matches = []
+    for row in rows[:8]:
+        if not isinstance(row, dict) or not isinstance(data := row.get('data'), dict):
+            continue
+        if not isinstance(info := row.get('header'), dict) or not isinstance(urls := data.get('ext_urls'), list):
+            continue
+        title = data.get('title') or data.get('source') or info.get('index_name')
+        for value in urls[:3]:
+            if url := source_url(value, reverse=True):
+                matches.append(_match(title, url, info.get('thumbnail')))
+    return _unique(matches), {name: value for name in ('short_remaining', 'long_remaining')
+                              if isinstance(value := header.get(name), int)}
+
+
 def _bright_candidates(data):
     if not isinstance(data, dict):
         return []
@@ -398,5 +443,6 @@ def search_previews(previews: dict[str, bytes], *, provider: str | None = None) 
             path.write_bytes(data)
             if provider is None:
                 return sha, _lookup(path)
-            return sha, _attempt(provider, _yandex if provider == 'yandex' else _lens, path)
+            engines = {'yandex': _yandex, 'lens': _lens, 'saucenao': _saucenao}
+            return sha, _attempt(provider, engines[provider], path)
         return dict(pool.map(search, enumerate(previews.items())))

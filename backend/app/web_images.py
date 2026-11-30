@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 from PIL import Image, ImageChops, ImageStat
 
 from . import commons
+from .config import settings
 from .evidence import PlainText, _plain
 from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, _xml, image_phash, pixel_hash
 from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
@@ -600,7 +601,9 @@ def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadli
     assets = {asset['sha256']: asset for asset in assets}
     indexes = _comparison_index(assets)
     image_hints = image_hints or {}
-    deadline = deadline if deadline is not None else monotonic() + 75
+    if deadline is None:
+        batches = (eligible + LINK_WORKERS - 1) // LINK_WORKERS
+        deadline = monotonic() + min(settings.linked_search_max_seconds, max(35, batches * 18 + 15))
     findings, checks = {}, []
     policies, samples = {}, {}
     totals = {'received': received, 'eligible': eligible, 'processed': 0, 'checked': 0,
