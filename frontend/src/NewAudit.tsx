@@ -2,11 +2,21 @@ import { useEffect, useRef, useState } from 'react'
 import type { DragEvent, FormEvent } from 'react'
 import { ArrowDownToLine, ArrowRight, FileText, Globe2, LoaderCircle, LockKeyhole, ScanLine, Upload, X } from 'lucide-react'
 import { describeError, formatSize, request } from './api'
-import type { AuditOptions, AuditSummary, Settings, UploadResult } from './api'
+import type { AuditOptions, AuditProgress, AuditSummary, Settings, UploadResult } from './api'
 import { Notice, PageTitle } from './ui'
 
 export const localOptions: AuditOptions = { online_search: false, ai_analysis: false, intended_use: 'commercial' }
 const allowedExtensions = new Set(['pdf', 'docx', 'pptx', 'html', 'htm', 'png', 'jpg', 'jpeg', 'webp', 'svg', 'zip'])
+const progressStorageKey = 'tracemuse.audit-progress'
+const progressPhases: Record<string, string> = {
+  upload: 'Загрузка файлов', reference: 'Чтение презентации со ссылками', extraction: 'Извлечение изображений',
+  links: 'Проверка предоставленных ссылок', images: 'Поиск источников', ai: 'Уточнение поисковых запросов',
+  report: 'Формирование отчёта', done: 'Проверка завершена',
+}
+const imageStages: Record<string, string> = {
+  cache: 'Кеш', metadata: 'Метаданные', commons: 'Wikimedia Commons', ocr: 'OCR', yandex: 'Яндекс',
+  text: 'Поиск по тексту', catalogs: 'Каталоги', adobe: 'Adobe Stock', lens: 'Google Lens', ai: 'Поиск по запросам ИИ',
+}
 
 export function AuditConsent({ value, onChange, disabled = false }: {
   value: AuditOptions
@@ -59,9 +69,71 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
   const [reference, setReference] = useState<File>()
   const [over, setOver] = useState(false)
   const [options, setOptions] = useState(localOptions)
-  const [busy, setBusy] = useState(false)
+  const [trackingId, setTrackingId] = useState(() => sessionStorage.getItem(progressStorageKey) ?? '')
+  const restoredId = useRef(trackingId)
+  const [busy, setBusy] = useState(Boolean(trackingId))
+  const [progress, setProgress] = useState<AuditProgress>()
   const [issues, setIssues] = useState<string[]>([])
   const [created, setCreated] = useState<AuditSummary[]>([])
+  const mounted = useRef(false)
+  const openAudit = useRef(onOpen)
+
+  useEffect(() => { openAudit.current = onOpen }, [onOpen])
+  useEffect(() => {
+    mounted.current = true
+    const leaving = () => { mounted.current = false }
+    window.addEventListener('pagehide', leaving)
+    return () => {
+      leaving()
+      window.removeEventListener('pagehide', leaving)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!trackingId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    let missing = 0
+    const restored = restoredId.current === trackingId
+    function stop() {
+      sessionStorage.removeItem(progressStorageKey)
+      setTrackingId('')
+      setBusy(false)
+    }
+    async function poll() {
+      try {
+        const response = await fetch(`/api/audit-progress/${trackingId}`, { signal: controller.signal })
+        if (response.ok) {
+          const current = await response.json() as AuditProgress
+          if (controller.signal.aborted) return
+          setProgress(current)
+          if (current.status !== 'running') {
+            if (restored) {
+              if (current.result) {
+                const errors = current.result.errors ?? []
+                setCreated(current.result.items)
+                setIssues(errors.map(item => `${item.filename} — ${item.message}`))
+                if (!errors.length && current.result.items.length === 1) openAudit.current(current.result.items[0].id)
+              } else {
+                setIssues([current.message ?? 'Не удалось завершить проверку.'])
+              }
+              stop()
+            }
+            return
+          }
+        } else if (response.status === 404 && restored && ++missing >= 5) {
+          setIssues(['Активная проверка не найдена. Готовый отчёт доступен в истории.'])
+          stop()
+          return
+        }
+      } catch {
+        // The upload can continue while the status endpoint is temporarily unreachable.
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => { void poll() }, 1200)
+    }
+    void poll()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [trackingId])
 
   function addFiles(incoming: File[]) {
     if (busy) return
@@ -118,13 +190,20 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
     if (options.reverse_search !== undefined) data.append('reverse_search', String(options.reverse_search))
     if (options.intended_use) data.append('intended_use', options.intended_use)
     setBusy(true)
+    const identity = crypto.randomUUID()
+    sessionStorage.setItem(progressStorageKey, identity)
+    setTrackingId(identity)
+    setProgress(undefined)
     setIssues([])
     setCreated([])
     try {
-      const response = await request<UploadResult>('/audits', { method: 'POST', body: data }, (status, body) => {
+      const response = await request<UploadResult>('/audits', {
+        method: 'POST', body: data, headers: { 'X-TraceMuse-Progress': identity },
+      }, (status, body) => {
         if (status !== 422 || !body || typeof body !== 'object') return false
         return 'items' in body && Array.isArray(body.items) && 'errors' in body && Array.isArray(body.errors)
       })
+      if (!mounted.current) return
       const errors = response.errors ?? []
       setIssues(errors.map(item => `${item.filename} — ${item.message}`))
       setCreated(response.items)
@@ -137,9 +216,13 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
       }
       if (!errors.length && response.items.length === 1 && window.location.hash === '#/new') onOpen(response.items[0].id)
     } catch (error) {
-      setIssues([describeError(error)])
+      if (mounted.current) setIssues([describeError(error)])
     } finally {
-      setBusy(false)
+      if (mounted.current) {
+        sessionStorage.removeItem(progressStorageKey)
+        setTrackingId('')
+        setBusy(false)
+      }
     }
   }
 
@@ -207,6 +290,22 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
       <section className="panel form-panel audit-options" aria-label="Условия проверки">
         <AuditConsent value={options} onChange={setOptions} disabled={busy} />
         <p className="privacy"><LockKeyhole size={17} /> Исходные файлы сохраняются локально, чтобы проверку можно было повторить.</p>
+        {busy && progress && <div aria-live="polite" className="source-selection">
+          <div>
+            <strong>{progressPhases[progress.phase] ?? 'Выполняется проверка'}</strong>
+            {progress.file_number > 0 && <p className="muted">Файл {progress.file_number} из {progress.files} · {progress.filename}</p>}
+            {progress.detected > 0 && <>
+              <progress value={progress.completed} max={progress.detected} aria-label="Проверенные изображения" />
+              <p>Проверено {progress.completed} из {progress.detected} · Активно {progress.active.length}</p>
+              <p className="muted">Условия установлены у {progress.confirmed} · Без подтверждения {progress.unconfirmed} · Технические ошибки {progress.errors}</p>
+            </>}
+            {progress.active.length > 0 && <p className="muted">{[...new Set(progress.active.map(stage => imageStages[stage] ?? stage))].join(' · ')}</p>}
+            {(progress.links.processed > 0 || progress.links.pending > 0) && <p className="muted">
+              Ссылок обработано {progress.links.processed} · Осталось {progress.links.pending}
+            </p>}
+            <p className="muted">Прошло {progress.seconds} с</p>
+          </div>
+        </div>}
         <button className="button button-primary submit-button" type="submit" disabled={busy || !files.length}>
           {busy ? <LoaderCircle className="spinning" size={18} /> : <ArrowRight size={18} />}
           {busy ? 'Выполняется проверка…' : 'Проверить материалы'}

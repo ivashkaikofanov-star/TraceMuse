@@ -6,7 +6,7 @@ from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
@@ -235,7 +235,9 @@ def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) 
 def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analysis: bool,
               intended_use: str = 'unspecified', reverse_search: bool | None = None, *,
               reference: tuple[str, list[str | dict]] | None = None,
-              batch_id: str | None = None, batch_position: int | None = None, use_cache: bool = True) -> dict:
+              batch_id: str | None = None, batch_position: int | None = None, use_cache: bool = True,
+              progress=None) -> dict:
+    started = monotonic()
     filename = display_filename(raw_filename)
     limit = settings.max_upload_mb * 1024 * 1024
     digest = hashlib.sha256()
@@ -258,14 +260,22 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
         reverse_enabled = online_search and reverse_search is not False
         with (OriginalImages() if online_search else nullcontext()) as original_images:
             extracted = extract(pending, filename, previews=previews, original_images=original_images)
+            extracted_at = monotonic()
             image_review = review_images(extracted, intended_use, online_search, ai_analysis,
                                          previews if reverse_enabled else None, report_previews=previews,
-                                         reference=reference, original_images=original_images, use_cache=use_cache)
+                                         reference=reference, original_images=original_images, use_cache=use_cache,
+                                         progress=progress)
+        reviewed_at = monotonic()
+        if progress:
+            progress.update(phase='report')
         sources = search_sources(extracted, sha256, online_search, image_lookup=False)
         legal = check_legal(extracted)
         ai = analyze(extracted, sources, legal, ai_analysis, image_review=image_review)
         result = {'extraction': extracted, 'sources': sources, 'legal': legal, 'ai': ai, 'image_review': image_review,
                   'build': runtime_build(),
+                  'timings': {'extraction_seconds': round(extracted_at - started, 3),
+                              'image_review_seconds': round(reviewed_at - extracted_at, 3),
+                              'report_seconds': round(monotonic() - reviewed_at, 3)},
                   'assessment': assessment(extracted, sources, legal, intended_use),
                   'options': {'online_search': online_search, 'ai_analysis': ai_analysis, 'intended_use': intended_use}}
         if not use_cache:

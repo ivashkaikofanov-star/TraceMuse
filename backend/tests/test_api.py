@@ -2,8 +2,11 @@ import hashlib
 import json
 import sqlite3
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from urllib.parse import urlencode
 from zipfile import ZipFile
+from uuid import uuid4
 
 import pytest
 import httpx
@@ -144,6 +147,38 @@ def test_input_errors_and_local_origin_guard(isolated_data):
         assert session.get('/api/audits').json() == {'items': []}
 
 
+def test_progress_reports_actual_active_stage_and_survives_new_request(isolated_data, monkeypatch):
+    active, release = Event(), Event()
+    photo = BytesIO()
+    Image.new('RGB', (150, 120), 'blue').save(photo, 'JPEG')
+
+    def query(*_args):
+        active.set()
+        assert release.wait(12)
+        return {}
+
+    monkeypatch.setattr(rights, '_query', query)
+    monkeypatch.setattr('app.audits.search_sources', lambda *_, **__: {'status': 'complete', 'items': []})
+    identity = str(uuid4())
+    with client() as session, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(session.post, '/api/audits', files={'files': ('fixture.jpg', photo.getvalue())},
+                                 data={'online_search': 'true', 'reverse_search': 'false'},
+                                 headers={'X-TraceMuse-Progress': identity})
+        try:
+            assert active.wait(7)
+            poll = session.get('/api/audit-progress/' + identity)
+            assert poll.status_code == 200 and poll.headers['cache-control'] == 'no-store'
+            snapshot = poll.json()
+            assert snapshot['active'] == ['commons'] and snapshot['detected'] == 1 and snapshot['completed'] == 0
+        finally:
+            release.set()
+        posted = result.result(timeout=12)
+        assert posted.status_code == 201
+        recovered = session.get('/api/audit-progress/' + identity).json()
+        assert recovered['status'] == 'done' and recovered['result'] == posted.json()
+        assert recovered['completed'] == recovered['unconfirmed'] == 1 and recovered['active'] == []
+
+
 def test_source_presentation_verifies_link_without_granting_permission(isolated_data, monkeypatch):
     primary = BytesIO()
     Image.new('RGB', (200, 150), 'blue').save(primary, format='JPEG')
@@ -172,6 +207,7 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         audit_id = response.json()['items'][0]['id']
         audit_url = f'/api/audits/{audit_id}'
         review = session.get(audit_url + '/report.json').json()['result']['image_review']
+        assert review['linked_check'].pop('seconds') >= 0
         assert review['linked_check'] == {'reference': 'sources.pptx', 'checked': 1, 'eligible': 1, 'matched': 1,
                                           'received': 2, 'processed': 1, 'pending': 0, 'skipped': 1,
                                           'skip_reasons': {'unsupported_url': 1},

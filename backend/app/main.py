@@ -2,7 +2,7 @@ import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Literal, get_args
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exception_handlers import request_validation_exception_handler
@@ -27,6 +27,7 @@ from .deepseek import (active_provider, choose_provider, configure_provider, con
 from .diagnostics import search_checks
 from .evidence import LEGAL_REGISTRIES
 from .extraction import ExtractionError, presentation_links
+from .progress import audit_progress, start_progress
 from .report import render_pdf
 
 logger = logging.getLogger(__name__)
@@ -53,7 +54,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.add_middleware(CORSMiddleware, allow_origins=DEV_ORIGINS,
-                   allow_methods=['GET', 'POST', 'PUT', 'DELETE'], allow_headers=['Content-Type'])
+                   allow_methods=['GET', 'POST', 'PUT', 'DELETE'], allow_headers=['Content-Type', 'X-TraceMuse-Progress'])
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
 
 
@@ -121,8 +122,10 @@ def audits():
     return {'items': list_audits()}
 
 
-def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: UploadFile | None) -> dict:
+def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: UploadFile | None, progress=None) -> dict:
     reference = None
+    if progress:
+        progress.update(files=len(files), phase='reference' if reference_file else 'extraction')
     if reference_file:
         try:
             reference = (display_filename(reference_file.filename or ''), presentation_links(reference_file.file, located=True))
@@ -135,11 +138,13 @@ def _run_batch(files: list[UploadFile], options: AuditOptions, reference_file: U
             conn.execute('INSERT INTO audit_batches (id, errors_json) VALUES (?, ?)', (batch_id, '[]'))
     for position, file in enumerate(files):
         filename = file.filename or ''
+        if progress:
+            progress.start_file(position + 1, display_filename(filename))
         try:
             items.append(run_audit(file.file, filename, options.online_search, options.ai_analysis,
                                    options.intended_use, options.reverse_search, reference=reference,
                                    batch_id=batch_id, batch_position=position if batch_id else None,
-                                   use_cache=options.use_cache))
+                                   use_cache=options.use_cache, progress=progress))
         except ExtractionError as exc:
             errors.append({'filename': filename, 'message': str(exc)})
         except Exception as exc:
@@ -190,6 +195,31 @@ def _bounded_multipart(request: Request, limit: int):
     }}}},
 })
 async def create_audits(request: Request):
+    progress = None
+    if identity := request.headers.get('X-TraceMuse-Progress'):
+        try:
+            key = UUID(identity)
+            if key.version != 4:
+                raise ValueError
+        except ValueError as exc:
+            raise HTTPException(400, 'Некорректный идентификатор проверки.') from exc
+        try:
+            progress = start_progress(key)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    try:
+        result = await _process_upload(request, progress)
+    except BaseException as exc:
+        if progress:
+            detail = exc.detail if isinstance(exc, HTTPException) else 'Не удалось завершить проверку.'
+            progress.finish(message=detail)
+        raise
+    if progress:
+        progress.finish(result=result)
+    return JSONResponse(result, status_code=201 if result['items'] else 422)
+
+
+async def _process_upload(request, progress):
     limit = settings.max_upload_mb * 1024 * 1024
     bounded_request = _bounded_multipart(request, limit)
     try:
@@ -225,12 +255,19 @@ async def create_audits(request: Request):
             if intended_use not in get_args(IntendedUse):
                 raise HTTPException(400, 'Выберите поддерживаемый вариант использования материала.')
             options = AuditOptions(intended_use=intended_use, **{name: value == 'true' for name, value in flags.items()})
-            result = await run_in_threadpool(_run_batch, files, options, reference)
+            return await run_in_threadpool(_run_batch, files, options, reference, progress)
     except HTTPException as exc:
         if exc.detail == BODY_LIMIT_MESSAGE:
             raise HTTPException(413, BODY_LIMIT_MESSAGE) from exc
         raise
-    return JSONResponse(result, status_code=201 if result['items'] else 422)
+
+
+@app.get('/api/audit-progress/{identity}')
+def track_audit(identity: UUID):
+    progress = audit_progress(identity)
+    if progress is None:
+        raise HTTPException(404, 'Активная проверка не найдена.')
+    return JSONResponse(progress, headers={'Cache-Control': 'no-store'})
 
 
 def require_audit(audit_id: int, *, diagnostic=False) -> dict:

@@ -137,6 +137,24 @@ export interface Health {
   max_files?: number
 }
 
+export interface AuditProgress {
+  status: 'running' | 'done' | 'failed'
+  phase: string
+  files: number
+  file_number: number
+  filename?: string
+  detected: number
+  completed: number
+  confirmed: number
+  unconfirmed: number
+  errors: number
+  active: string[]
+  links: { processed: number, pending: number }
+  seconds: number
+  result?: UploadResult
+  message?: string
+}
+
 export async function request<T>(path: string, init?: RequestInit, accept?: (status: number, body: unknown) => boolean): Promise<T> {
   const response = await fetch('/api' + path, init)
   if (response.status === 204) return undefined as T

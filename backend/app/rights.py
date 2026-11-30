@@ -394,7 +394,7 @@ def _outcome(asset, state, intended_use, preview, status):
         'web_matches': list(state['web_matches'].values()), 'reverse_attempts': attempts,
         'diagnostics': {key: state[key] for key in (
             'pages', 'candidates', 'metadata', 'commons', 'text', 'queries', 'gaps', 'cache', 'seconds', 'resolution',
-            'blocking_gaps', 'catalogs', 'watermark', 'ocr', 'commons_detail', 'image_input',
+            'blocking_gaps', 'catalogs', 'watermark', 'ocr', 'commons_detail', 'image_input', 'stage_seconds',
         )} | {key: asset.get(key) for key in ('sha256', 'sha1', 'phash', 'width', 'height', 'format')},
     }
     choice = {'keep': 'Можно использовать', 'credit': 'Нужна подпись', 'restricted': 'Заменить',
@@ -417,7 +417,7 @@ def _state():
             'commons': 'not_started', 'text': 'not_started', 'queries': [], 'gaps': [],
             'cache': 'not_used', 'seconds': 0, 'resolution': 'not_started',
             'blocking_gaps': [], 'catalogs': [], 'watermark': [], 'ocr': {'status': 'not_started'},
-            'commons_detail': {}, 'image_input': {}}
+            'commons_detail': {}, 'image_input': {}, 'stage_seconds': {}}
 
 
 def _search_variant(asset, originals, previews):
@@ -643,13 +643,18 @@ def _verify_source(asset, intended_use, photos, url, read, state):
 def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled: bool,
                   previews: dict[str, bytes] | None = None, *, report_previews: dict[str, bytes] | None = None,
                   reference: tuple[str, list[str | dict]] | None = None, original_images=None, use_cache=True,
-                  image_id: str | None = None, image_reference: str | None = None) -> dict:
+                  image_id: str | None = None, image_reference: str | None = None, progress=None) -> dict:
     assets = [asset for asset in _assets(extraction) if image_id is None or asset['id'] == image_id]
+    if progress:
+        progress.update(detected=len(assets), phase='links' if online else 'extraction')
     if not assets:
         return {'status': 'no_images', 'total': 0, 'checked': 0, 'items': []}
     photos = report_previews or previews or {}
     states = {asset['sha256']: _state() for asset in assets}
     if not online:
+        if progress:
+            for asset in assets:
+                progress.finish_image(asset['id'], confirmed=False, error=False)
         return {'status': 'local_only', 'total': len(assets), 'checked': 0, 'items': [
             _outcome(asset, _state(), intended_use, photos.get(asset['sha256']), 'disabled') for asset in assets
         ]}
@@ -671,7 +676,9 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
     urls = [{'url': url, 'slides': slides.get(url, [])} for url in extraction.get('links', [])]
     if reference:
         urls.extend(reference[1])
-    linked, findings = web_images.compare_links(assets, urls, photos, read=read)
+    link_started = monotonic()
+    linked, findings = web_images.compare_links(assets, urls, photos, read=read, on_progress=progress.links if progress else None)
+    linked['seconds'] = round(monotonic() - link_started, 3)
     if reference:
         linked['reference'] = reference[0]
     for asset in assets:
@@ -692,16 +699,30 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
             state['resolution'] = 'provided_source'
 
     executable = _exiftool_executable()
+    if progress:
+        progress.update(phase='images')
     with httpx.Client(headers=HTTP_HEADERS, follow_redirects=False) as client, ThreadPoolExecutor(max_workers=3) as pool:
         def deterministic(asset):
             sha = asset['sha256']
             state = states[sha]
             started = monotonic()
+            stage_name, stage_started = None, started
+
+            def stage(name):
+                nonlocal stage_name, stage_started
+                now = monotonic()
+                if stage_name:
+                    state['stage_seconds'][stage_name] = round(now - stage_started, 3)
+                stage_name, stage_started = name, now
+                if progress:
+                    progress.image(asset['id'], name)
+
             try:
                 if _confirmed(state['materials']):
                     return
                 # Explicit links are an independent, current check. In particular
                 # do not replace contradictory fresh evidence with cached evidence.
+                stage('cache')
                 if use_cache and (cached := _cached_evidence(sha)) and not state['materials']:
                     checked_at, materials = cached
                     if _confirmed(materials):
@@ -710,10 +731,12 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                         state['resolution'] = 'cache'
                         return
                 state['cache'] = 'miss' if use_cache else 'bypassed'
+                stage('metadata')
                 _metadata(asset, originals, executable, monotonic() + 7, state, photos, read)
                 if _confirmed(state['materials']):
                     state['resolution'] = 'metadata'
                     return
+                stage('commons')
                 state['commons_detail'] = _commons_hash(client, monotonic() + 9, asset, state['materials'])
                 state['commons'] = state['commons_detail']['status']
                 if state['commons'] not in commons.EXACT_COMPLETED and state['commons'] != 'not_run':
@@ -721,6 +744,7 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 if _confirmed(state['materials']):
                     state['resolution'] = 'commons'
                     return
+                stage('ocr')
                 state['ocr'] = recognize_watermark(originals.get(sha) or photos.get(sha))
                 hints = state['ocr'].get('hints', [])
                 state['watermark'] = list(dict.fromkeys(hint['value'] for hint in hints))
@@ -733,6 +757,7 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                         return
                 variant = None
                 if previews is not None:
+                    stage('yandex')
                     variant, input_kind = _search_variant(asset, originals, previews)
                     if variant:
                         state['image_input']['search'] = input_kind
@@ -745,27 +770,40 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                         state['gaps'].append('reverse_image_unavailable')
                 terms = (*state['watermark'], asset['description'], asset['metadata_hint'], *state['labels'],
                          asset['search_context'], asset['name'].rsplit('.', 1)[0])
+                stage('text')
                 _search_terms(client, asset, photos, state, terms, 22, 4)
                 if _confirmed(state['materials']):
                     state['resolution'] = 'text'
                     return
+                stage('catalogs')
                 _search_catalogs(client, asset, photos, state, terms, read)
                 if _confirmed(state['materials']):
                     return
                 if previews is not None and variant:
-                    _adobe_visual(client, asset, photos, variant, state, read)
+                    if settings.adobe_stock_visual_search and settings.adobe_stock_api_key.get_secret_value():
+                        stage('adobe')
+                        _adobe_visual(client, asset, photos, variant, state, read)
                     if _confirmed(state['materials']):
                         return
+                    stage('lens')
                     _reverse(asset, variant, photos, state, read, 'lens')
                     if _confirmed(state['materials']):
                         state['resolution'] = 'lens'
             finally:
+                stage(None)
                 state['seconds'] = round(monotonic() - started, 2)
+                if progress:
+                    confirmed = _confirmed(state['materials'])
+                    if confirmed or not ai_enabled:
+                        progress.finish_image(asset['id'], confirmed=confirmed,
+                                              error=not confirmed and bool(_blocking_gaps(state)))
 
         list(pool.map(deterministic, assets))
         remaining = [asset for asset in assets if not _confirmed(states[asset['sha256']]['materials'])]
         planning = {'status': 'disabled', 'queries': {}}
         if ai_enabled and remaining:
+            if progress:
+                progress.update(phase='ai')
             try:
                 planning = plan_image_searches([
                     {'id': asset['id'], 'name': asset['name'], 'context': asset['search_context'][:360],
@@ -785,11 +823,15 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                            if isinstance(query, str) and _meaningful(query).casefold() not in tried]
                 if not queries:
                     return
+                if progress:
+                    progress.image(asset['id'], 'ai')
                 started = monotonic()
                 _search_terms(client, asset, photos, state, queries, 14, 3)
                 if not _confirmed(state['materials']):
                     _search_catalogs(client, asset, photos, state, queries, read)
-                state['seconds'] += round(monotonic() - started, 2)
+                elapsed = round(monotonic() - started, 3)
+                state['seconds'] += elapsed
+                state['stage_seconds']['ai'] = elapsed
                 if _confirmed(state['materials']):
                     state['resolution'] = 'ai_query'
 
@@ -826,6 +868,8 @@ def review_images(extraction: dict, intended_use: str, online: bool, ai_enabled:
                 except sqlite3.Error:
                     pass
         items.append(_outcome(asset, state, intended_use, photos.get(sha), status))
+        if progress:
+            progress.finish_image(asset['id'], confirmed=bool(items[-1]['source']), error=status != 'completed')
 
     return {'status': 'partial' if any(item['search_status'] != 'completed' for item in items) else 'complete',
             'total': len(assets), 'checked': len(assets), 'model_status': planning['status'],

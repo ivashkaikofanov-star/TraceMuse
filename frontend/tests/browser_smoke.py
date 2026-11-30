@@ -133,7 +133,10 @@ with sync_playwright() as p:
         card.get_by_text('Расширенные настройки подключения').click()
         if shots:
             page.screenshot(path=shots / 'settings-desktop.png', full_page=True, animations='disabled')
-        page.get_by_label('Активный провайдер ИИ').select_option('deepseek')
+        with page.expect_response(lambda response: response.url.endswith('/api/settings/active')
+                                  and response.request.method == 'PUT') as selected_provider:
+            page.get_by_label('Активный провайдер ИИ').select_option('deepseek')
+        assert selected_provider.value.ok
         expect(page.get_by_label('API-ключ')).to_have_value('')
         assert not desktop.request.get(base + 'api/settings').json()['ai']['has_key']
         page.get_by_label('Активный провайдер ИИ').select_option('off')
