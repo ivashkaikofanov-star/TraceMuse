@@ -26,6 +26,7 @@ from .config import BACKEND_DIR, settings
 from .evidence import _plain, _read
 from .license_evidence import host_matches, unsplash_id
 from .public_web import public_url, retry_after
+from .stock_sources import STOCK_SOURCES, card_identity
 
 YANDEX_HOSTS = {'yandex.ru', 'www.yandex.ru', 'yandex.com', 'www.yandex.com', 'ya.ru'}
 LENS_HOSTS = {'lens.google.com', 'www.google.com', 'google.com'}
@@ -35,7 +36,8 @@ LENS_WORKER = BACKEND_DIR / 'lens_worker.py'
 MAX_RESULTS = 40
 _RATE_LIMIT = {}
 _RATE_LOCK = Lock()
-LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com', 'flickr.com')
+LICENSE_SITES = ('commons.wikimedia.org', 'freepik.com', 'unsplash.com', 'pexels.com', 'pixabay.com', 'flickr.com',
+                 *(host for source in STOCK_SOURCES.values() for host in sorted(source.hosts) if not host.startswith('www.')))
 IGNORED_SITES = ('storage.googleapis.com', 'vk.ru', 'vk.com', 'mavink.com', 'sprashivalka.com', 'pinimg.com',
                  'yandex.ru', 'yandex.com', 'yandex.net', 'ya.ru', 'ai.google', 'lens.google.com',
                  'images.google.com', 'www.google.com')
@@ -100,6 +102,8 @@ def source_url(value, *, reverse=False):
         return None
     if reverse and host == 'commons.wikimedia.org' and not path.startswith('/wiki/File:'):
         return None
+    if reverse and any(host in source.hosts for source in STOCK_SOURCES.values()) and not card_identity(url):
+        return None
     query = [(key, val) for key, val in parse_qsl(parsed.query, keep_blank_values=True)
              if not key.lower().startswith('utm_') and key.lower() not in {'fbclid', 'gclid', 'yclid'}]
     return urlunsplit(parsed._replace(query=urlencode(query), fragment=''))
@@ -108,6 +112,8 @@ def source_url(value, *, reverse=False):
 def source_key(url):
     parsed = urlsplit(url)
     host, path = parsed.hostname.removeprefix('www.'), unquote(parsed.path.rstrip('/'))
+    if identity := card_identity(url):
+        return 'stock_card', *identity
     if any(host_matches(host, domain) for domain in ('freepik.com', 'magnific.com')) and not host.startswith('img.'):
         if card := re.search(r'/(free|premium)-(photo|vector|psd)/[^/]+_(\d+)\.htm$', path):
             return 'freepik/magnific', card[1], card[2], card[3]
@@ -135,7 +141,7 @@ def license_links(matches):
         parsed = urlsplit(url)
         priority = next((i for i, domain in enumerate(LICENSE_SITES) if host_matches(parsed.hostname, domain)),
                         len(LICENSE_SITES))
-        card = bool(re.search(
+        card = bool(card_identity(url) or re.search(
             r'/(?:wiki/File:|photos?/[^/?]+|wallpaper/[^/?]+|(?:free|premium)-(?:photo|vector|psd)/[^/?]+)',
             unquote(parsed.path), re.I,
         ))

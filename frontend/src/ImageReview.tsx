@@ -57,6 +57,10 @@ function ImageResult({ card, check, canRetry, auditId }: {
           {card.source_name}<ExternalLink size={14} aria-hidden="true" />
         </a></p>
         <p><strong>Тип лицензии:</strong> {card.license}</p>
+        {card.license_url && <p><a className="text-link" href={card.license_url} target="_blank" rel="noreferrer">
+          Условия использования<ExternalLink size={14} aria-hidden="true" />
+        </a></p>}
+        {card.author && <p><strong>Автор:</strong> {card.author}</p>}
         <p><strong>Пояснение:</strong> {card.explanation}</p>
         <p><strong>Действие:</strong> {card.action}</p>
         {card.credit && <div className="license-credit">

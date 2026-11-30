@@ -4,6 +4,7 @@ import re
 from typing import Literal, NotRequired, TypedDict
 
 from .photo_license import CONFIRMED_MATCHES
+from .public_web import public_url
 from .reverse_search import source_url
 
 
@@ -14,6 +15,8 @@ class ImageCard(TypedDict):
     image: str | None
     source_name: NotRequired[str]
     source_url: NotRequired[str]
+    license_url: NotRequired[str]
+    author: NotRequired[str]
     license: NotRequired[str]
     explanation: NotRequired[str]
     action: NotRequired[str]
@@ -66,9 +69,17 @@ def image_cards(review: dict) -> list[ImageCard]:
                 card['credit'] = item['credit']
             else:
                 card['status'], card['action'] = 'restricted', 'Заменить исходное изображение на другое.'
+                if licence['kind'] in {'paid_license_required', 'stock_download'}:
+                    card['action'] = 'Оформить подходящую лицензию и сохранить подтверждение.'
+                elif licence['kind'] == 'editorial_only':
+                    card['action'] = 'Для коммерческой публикации получить отдельное разрешение или заменить изображение.'
             card['source_name'] = source.get('license_source') or 'Страница материала'
             card['source_url'] = url
             card['license'] = licence.get('name') or rights.get('label', '')
+            if terms := public_url(licence.get('url')):
+                card['license_url'] = terms
+            if author := source.get('author'):
+                card['author'] = author
             card['explanation'] = ' '.join(
                 value for value in (rights.get('detail'), rights.get('changes'), rights.get('warning')) if value
             )

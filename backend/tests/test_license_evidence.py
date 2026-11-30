@@ -149,6 +149,17 @@ def test_stock_rules_require_image_and_keep_unsplash_plus_separate():
                                                page_data=b'', image_on_page=True)
 
 
+def test_professional_catalog_rejects_other_ids_unofficial_hosts_and_non_cards():
+    card = 'https://www.istockphoto.com/vector/fixture-gm1234567-123456'
+    media = 'https://media.istockphoto.com/id/1234567/vector/fixture.jpg'
+    evidence = license_evidence.extract_license(card, media, page_data=b'', image_on_page=True)
+    assert evidence['license']['kind'] == 'paid_license_required'
+    for page, picture, bound in [(card, media, False), (card, media.replace('1234567', '1234568'), True),
+                                 (card, media.replace('.com/', '.com.example.org/'), True),
+                                 ('https://www.istockphoto.com/legal/license-agreement', media, True)]:
+        assert not license_evidence.extract_license(page, picture, page_data=b'', image_on_page=bound).get('license')
+
+
 def test_freepik_403_has_specific_manual_review(monkeypatch):
     url = 'https://www.freepik.com/free-photo/forest_123.htm'
 

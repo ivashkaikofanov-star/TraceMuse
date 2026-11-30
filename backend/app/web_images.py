@@ -3,6 +3,7 @@
 import re
 from html import unescape
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 from io import BytesIO
@@ -18,6 +19,7 @@ from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, ima
 from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
+from .stock_sources import card_identity, media_identity
 from .visual_match import Geometry, normalized, same_crop
 
 MAX_LINKS = 18
@@ -190,6 +192,9 @@ def _match(asset, candidate, sample, visual=None):
 
 def _stock_card(url):
     parsed = urlsplit(url)
+    identity = media_identity(url)
+    if identity and identity[0] == 'ria':
+        return f'https://riamediabank.ru/media/{identity[1]}.html'
     if parsed.hostname not in STOCK_CDNS:
         return None
     name = re.fullmatch(r'/(premium|free)-(photo|vector)/([a-z0-9-]+)_\d+-(\d+)\.[a-z]+',
@@ -220,6 +225,8 @@ def _page_images(response):
         if url := public_url(urljoin(response.url, value)):
             if url != response.url and url not in urls:
                 urls.append(url)
+    if identity := card_identity(response.url):
+        urls.sort(key=lambda url: identity != media_identity(url))
     return page, [(url, by_url.get(url, [])) for url in urls[:4]]
 
 
@@ -236,6 +243,8 @@ def _describe(response, deadline, read, *, page_hint=None):
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
     page, entries = _page_images(response)
     primary_media = {public_url(urljoin(response.url, value)) for value in page.images}
+    if identity := card_identity(response.url):
+        primary_media.update(url for url, _ in entries if media_identity(url) == identity)
     if photo_id := unsplash_id(response.url):
         if page.canonical and unsplash_id(urljoin(response.url, page.canonical)) != photo_id:
             raise FetchError('каноническая карточка Unsplash относится к другому материалу')
@@ -307,6 +316,11 @@ def _material(candidate, match, deadline, read):
         result['terms_url'] = evidence['url']
     if evidence.get('notice'):
         result['terms'] = evidence['notice']
+    for key in ('asset_id', 'provenance', 'evidence_scope'):
+        if key in evidence:
+            result[key] = record[key] = evidence[key]
+    if evidence.get('evidence_scope'):
+        record['checked_at'] = datetime.now(UTC).isoformat(timespec='seconds')
     if licence := evidence.get('license'):
         if author := (evidence.get('author') or (candidate.get('page_author') if candidate.get('primary_media') else '')):
             result['author'] = record['author'] = author
@@ -315,7 +329,8 @@ def _material(candidate, match, deadline, read):
         result.setdefault('terms', f'Для этого изображения указана {licence["name"]}.')
         return result, record | {'license': licence, 'license_source': evidence['source']}
     if evidence.get('conflict'):
-        return result, None
+        result['license_conflict'] = True
+        return result, record | {'license': {}, 'license_conflict': True, 'license_source': evidence['source']}
     if parsed.hostname in BACKIEE_HOSTS and re.fullmatch(r'/wallpaper/[^/]+/\d+/?', parsed.path):
         media = urlsplit(candidate['media'])
         if media.hostname not in BACKIEE_HOSTS or not media.path.startswith('/static/wallpapers/'):
@@ -425,6 +440,8 @@ def _inspect(target, deadline, read, hints, target_only=False):
             response = read(url, deadline, MAX_DOWNLOAD)
             if stock and identity != source_key(response.url):
                 raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
+            if identity[0] == 'stock_card' and source_key(response.url) != identity:
+                raise FetchError('фотобанк перенаправил на другую карточку материала')
             if identity[:2] == ('flickr.com', 'photo') and source_key(response.url) != identity:
                 raise FetchError('Flickr перенаправил на страницу другого материала')
             if (requested_photo := unsplash_id(url)) and unsplash_id(response.url) != requested_photo:

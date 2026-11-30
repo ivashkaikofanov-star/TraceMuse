@@ -252,7 +252,7 @@ def test_backiee_www_recoded_primary_photo_reaches_pdf(tmp_path, monkeypatch):
     pdf = PdfReader(BytesIO(render_pdf({'filename': 'sample.jpg', 'result': {'image_review': review}})))
     assert 'разрешение правообладателя' in pdf.pages[0].extract_text().replace('\n', ' ')
     links = [a.get_object()['/A']['/URI'] for a in pdf.pages[0]['/Annots']]
-    assert links == [page]
+    assert links == [page, web_images.BACKIEE_TERMS]
 
 
 def test_gzip_is_decompressed_with_an_output_limit():

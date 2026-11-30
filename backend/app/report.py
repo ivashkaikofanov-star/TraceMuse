@@ -140,6 +140,10 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
                     Paragraph(f'<b>Пояснение:</b> {_text(card["explanation"])}', body),
                     Paragraph(f'<b>Действие:</b> {_text(card["action"])}', body),
                 ])
+                if terms := card.get('license_url'):
+                    section.append(Paragraph(f'<link href={quoteattr(terms)} color="#f18a58"><u>Условия использования</u></link>', body))
+                if author := card.get('author'):
+                    section.append(Paragraph(f'<b>Автор:</b> {_text(author)}', body))
                 if credit := card.get('credit'):
                     section.append(Paragraph(_text(credit), quiet))
             section.append(Spacer(1, 14))

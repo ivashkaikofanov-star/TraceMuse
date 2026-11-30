@@ -24,6 +24,10 @@ PROXY_HOSTS = frozenset({
     'www.goodfon.com', 'images.pexels.com', 'www.pexels.com', 'images.unsplash.com',
     'unsplash.com', 'www.unsplash.com', 'www.flickr.com', 'live.staticflickr.com', 'commons.wikimedia.org',
     'upload.wikimedia.org', 'thumb.wikimedia.org', 'avatars.mds.yandex.net', 'creativecommons.org',
+    'riamediabank.ru', 'www.riamediabank.ru', 'img.riamediabank.ru',
+    'istockphoto.com', 'www.istockphoto.com', 'media.istockphoto.com',
+    'gettyimages.com', 'www.gettyimages.com', 'media.gettyimages.com',
+    'stock.adobe.com', 'as1.ftcdn.net', 'as2.ftcdn.net',
 })
 REDIRECTS = {301, 302, 303, 307, 308}
 HEADERS = {**HTTP_HEADERS, 'Accept-Encoding': 'gzip, identity'}

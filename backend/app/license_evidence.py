@@ -16,6 +16,7 @@ from lxml import etree, html
 from .config import DEFAULT_EXIFTOOL_PATH, settings
 from .evidence import PlainText, _license, _plain
 from .public_web import FetchError, fetch, public_url
+from .stock_sources import catalog_conditions
 
 FREEPIK_TERMS = 'https://www.freepik.com/legal/terms-of-use'
 UNSPLASH_TERMS = 'https://unsplash.com/license'
@@ -370,6 +371,12 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
     structured = _page_result(declarations or [], page_url)
     if structured.get('conflict'):
         return structured
+    if image_on_page and (stock := catalog_conditions(page_url, image_url, page_data, declarations or [])):
+        if structured.get('license'):
+            return {'source': stock['source'], 'conflict': True,
+                    'notice': 'Условия фотобанка и открытая лицензия на карточке различаются.'}
+        return stock | {'author': next((name for _, row in declarations or []
+                                        if (name := _name(row.get('creator') or row.get('author')))), '')}
 
     metadata_note = {}
     if (image_primary or not structured.get('license')) and (executable := _exiftool_executable()):

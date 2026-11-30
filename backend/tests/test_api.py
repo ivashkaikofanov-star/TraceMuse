@@ -39,6 +39,44 @@ def upload(session, content=HTML, filename='Курсовая.html'):
     return session.post('/api/audits', files=[('files', (filename, content, 'text/html'))])
 
 
+@pytest.mark.parametrize(('card_url', 'media_url', 'terms', 'expected'), [
+    ('https://www.istockphoto.com/vector/fixture-gm1234567-123456',
+     'https://media.istockphoto.com/id/1234567/vector/fixture.jpg',
+     'https://www.istockphoto.com/legal/license-agreement', 'paid_license_required'),
+    ('https://riamediabank.ru/media/1234567.html',
+     'https://img.riamediabank.ru/images/vol1%2Fmedia%2Foriginal%2F0000%2F0123%2F45%2F000001234567_preview.jpg',
+     'https://riamediabank.ru/docs/about/license.html', 'paid_license_required'),
+    ('https://www.gettyimages.com/detail/news-photo/fixture/1234567',
+     'https://media.gettyimages.com/id/1234567/photo/fixture.jpg',
+     'https://www.gettyimages.com/eula', 'editorial_only'),
+])
+def test_stock_license_survives_persistence_and_report(isolated_data, monkeypatch, card_url, media_url, terms, expected):
+    image = BytesIO()
+    Image.new('RGB', (180, 120), 'orange').save(image, 'JPEG')
+    body = (f'<meta property="og:image" content="{media_url}"><meta name="author" content="Fixture Artist">').encode()
+    pages = {card_url: PublicResponse(card_url, 'text/html', body),
+             media_url: PublicResponse(media_url, 'image/jpeg', image.getvalue())}
+    monkeypatch.setattr(web_images, 'fetch', lambda url, *_: pages[url])
+
+    with client() as session:
+        audit_id = upload(session, image.getvalue(), 'photo.jpg').json()['items'][0]['id']
+        url = f'/api/audits/{audit_id}'
+        response = session.post(url + '/images/I1/retry', json={'reference_url': card_url, 'use_cache': False})
+        assert response.is_success, response.text
+        detail = session.get(url + '/report.json').json()['result']['image_review']['items'][0]
+        assert detail['rights']['category'] == expected
+        assert detail['source']['asset_id'] == '1234567'
+        assert detail['source']['match_kind'] == 'bytes'
+        assert detail['source']['author'] == 'Fixture Artist'
+        assert 'commercial_allowed' not in detail['source']['license'] or not detail['source']['license']['commercial_allowed']
+        public = session.get(url).json()['result']['image_review']['cards'][0]
+        assert public['source_url'] == card_url and public['license_url'] == terms
+        pdf = PdfReader(BytesIO(session.get(url + '/report.pdf').content))
+        assert 'Fixture Artist' in pdf.pages[0].extract_text()
+        links = [annot.get_object().get('/A', {}).get('/URI') for annot in pdf.pages[0].get('/Annots', [])]
+        assert {card_url, terms}.issubset(links)
+
+
 def test_upload_report_reopen_rerun_and_delete(isolated_data):
     with client() as session:
         assert session.get('/api/health').json()['max_upload_mb'] == 1
@@ -325,7 +363,9 @@ def test_retry_a_single_image_keeps_other_proofs_and_updates_existing_pdf(isolat
         assert verified in updated
         assert any(card.get('source_url', '').endswith('File:Second.jpg') for card in updated)
         pdf = PdfReader(BytesIO(session.get(path + '/report.pdf').content))
-        assert sum(len(page.get('/Annots', [])) for page in pdf.pages) == 2
+        links = [annot.get_object().get('/A', {}).get('/URI') for page in pdf.pages for annot in page.get('/Annots', [])]
+        assert {url.rsplit('/', 1)[-1] for url in links if '/wiki/File:' in url} == {'File:First.jpg', 'File:Second.jpg'}
+        assert sum('creativecommons.org' in url for url in links) == 2
 
 
 def test_source_check_uses_only_the_provided_page_and_refreshes_pdf(isolated_data, monkeypatch):

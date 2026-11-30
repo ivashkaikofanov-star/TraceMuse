@@ -32,7 +32,7 @@ STOP_WORDS = set('image photo picture logo photograph illustration background sl
 FORMAT_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
 CANDIDATES_PER_ENGINE = 32
 CANDIDATE_BATCH = 6
-CACHE_VERIFIER = 1
+CACHE_VERIFIER = 2
 EVIDENCE_MAX_AGE = 7 * 24 * 60 * 60
 
 
@@ -143,8 +143,13 @@ def _catalog_pages(client, deadline, term):
 
 
 def _record_match(matches, material):
-    if source_key(material['url']) not in {source_key(item['url']) for item in matches}:
-        matches.append(material)
+    key = source_key(material['url'])
+    for index, item in enumerate(matches):
+        if key == source_key(item['url']):
+            if material.get('license_conflict'):
+                matches[index] = material
+            return
+    matches.append(material)
 
 
 def _confirmed(matches):

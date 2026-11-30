@@ -64,6 +64,8 @@ export interface ImageCard {
   image: string | null
   source_name?: string
   source_url?: string
+  license_url?: string
+  author?: string
   license?: string
   explanation?: string
   action?: string

@@ -20,6 +20,9 @@ def _decision(category, label, action, detail, *, warning='', changes=''):
 
 def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool) -> dict:
     exact = [item for item in matches if item['match_kind'] in CONFIRMED_MATCHES]
+    if any(item.get('license_conflict') for item in exact):
+        return _decision('unknown', 'Противоречивые сведения об изображении', 'unverified',
+                         'У найденного изображения указаны противоречивые условия. Уточните их у правообладателя.')
     label = 'Условия не найдены или есть только перепечатка'
     if not exact:
         if branded:
@@ -40,11 +43,20 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
         return _decision('unknown', 'Противоречивые сведения об изображении', 'unverified',
                          'В найденных точных копиях указаны разные авторы или условия. Разрешение не установлено.')
     if licence.get('commercial_allowed') is False:
+        if kind == 'editorial_only':
+            return _decision(kind, licence['name'], 'restricted',
+                             'По условиям площадки для материала доступна редакционная лицензия. '
+                             'Для рекламы и другого коммерческого использования требуется отдельное разрешение.')
         if kind == 'backiee_personal':
             return _decision(kind, licence['name'], 'restricted',
                              'Площадка разрешает личное некоммерческое использование. Для коммерческой публикации требуется разрешение правообладателя.')
         return _decision(kind, licence['name'], 'restricted',
                          'Лицензия не разрешает коммерческое использование. Нужно отдельное разрешение правообладателя.')
+    if kind == 'paid_license_required':
+        return _decision(kind, licence['name'], 'conditional',
+                         'Проверьте доступный тип лицензии в карточке и оформите её для нужного использования. '
+                         'Сохраните подтверждение приобретения.',
+                         warning='Для защищённых знаков и изображённых людей могут потребоваться отдельные разрешения.')
     if branded:
         return _decision(kind, licence['name'], 'unverified',
                          'Условия на изображение найдены. Использование распознанного товарного знака требует отдельного основания; подписи для этого недостаточно.')
