@@ -3,6 +3,8 @@
 import argparse
 import json
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from hashlib import sha1, sha256
 from io import BytesIO
@@ -10,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from threading import Thread
 from time import monotonic, sleep
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 import uvicorn
@@ -40,6 +42,15 @@ GLOBAL_BASELINE = {
     'global-B': {'audit': 38, 'images': 71, 'originals_available': 51,
                  'images_with_ocr_hints': 0, 'images_matched': 26, 'conditions_confirmed': 0},
 }
+MVP_OFFICIAL = {
+    'I16': ('https://riamediabank.ru/media/9358724.html', '9358724', 'Алексей Никольский', 'paid_license_required'),
+    'I17': ('https://riamediabank.ru/media/9337210.html', '9337210', 'Алексей Филиппов', 'paid_license_required'),
+    'I33': ('https://lori.ru/1608469', '1608469', 'Михаил Марковский', None),
+    'I34': ('https://lori.ru/4770997', '4770997', 'Игорь Литвяк', 'editorial_only'),
+    'I35': ('https://lori.ru/37554510', '37554510', 'Андрей Степанов', None),
+    'I36': ('https://lori.ru/38202362', '38202362', 'E. O.', 'editorial_only'),
+}
+MVP_ORDER = (*MVP_OFFICIAL, 'I15', 'I18', 'I19', 'I31', 'I32', 'I39', 'I40', 'I41', 'I46', 'I64', 'I68')
 
 
 def write_json(path, data):
@@ -204,8 +215,11 @@ def run_case(client, directory, label, files, manifest=None, *, reference=None, 
                     sources.add(source_key(url))
                 if terms := card.get('license_url'):
                     sources.add(source_key(terms))
+                for field in ('candidate_url', 'media_url', 'agreement_url'):
+                    if address := card.get(field):
+                        sources.add(source_key(address))
                 if manifest is None:
-                    result['confirmed'] += bool(url)
+                    result['confirmed'] += bool(source.get('license', {}).get('kind') and url)
                     continue
                 digest = image['diagnostics']['sha256']
                 wanted = expected.get(digest)
@@ -245,6 +259,76 @@ def run_case(client, directory, label, files, manifest=None, *, reference=None, 
     return result
 
 
+def run_mvp(client, directory, archive_path, stages, selected):
+    with ZipFile(archive_path) as archive, TemporaryDirectory(prefix='tracemuse-controls-') as folder:
+        controls = {}
+        for entry in archive.infolist():
+            if not (match := re.fullmatch(r'(?:[^/]+/)*blind/(I\d+)(?:[-_ ][^/]*)?\.(jpe?g|png|webp|gif|tiff?)',
+                                          entry.filename, re.I)):
+                continue
+            identifier = match[1].upper()
+            if identifier not in selected:
+                continue
+            if identifier in controls or entry.file_size > settings.max_upload_mb * 1024 * 1024:
+                raise ValueError(f'Duplicate or over-limit control: {identifier}')
+            path = Path(folder) / f'control.{match[2].lower()}'
+            # Keeping I16/I17 out of the production filename removes a possible hint.
+            case_dir = Path(folder) / identifier
+            case_dir.mkdir()
+            target = case_dir / path.name
+            target.write_bytes(archive.read(entry))
+            controls[identifier] = target
+
+        def record(identifier, audit_id, phase):
+            endpoint = f'/api/audits/{audit_id}'
+            raw = client.get(endpoint + '/report.json').raise_for_status().json()
+            public = client.get(endpoint).raise_for_status().json()
+            image, = raw['result']['image_review']['items']
+            card, = public['result']['image_review']['cards']
+            (directory / f'{identifier}-{phase}.pdf').write_bytes(client.get(endpoint + '/report.pdf').raise_for_status().content)
+            source = image.get('source') or {}
+            found = source.get('asset_id') or card.get('asset_id')
+            kind = (source.get('license') or {}).get('kind')
+            expected = MVP_OFFICIAL.get(identifier)
+            verdict = 'DIAGNOSTIC'
+            if expected:
+                url, asset_id, author, licence = expected
+                if (found == asset_id and kind and (not licence or kind == licence) and source.get('url')
+                        and source_key(url) == source_key(source['url'])
+                        and ' '.join((source.get('author') or '').split()).casefold() == author.casefold()):
+                    verdict = 'PASS'
+                elif found == asset_id and not kind and card['status'] in {'metadata_hint', 'matched_unknown'}:
+                    verdict = 'PARTIAL'
+                else:
+                    verdict = 'FAIL'
+            stages[f'{identifier}-{phase}'] = {'status': verdict, 'asset_id': found, 'license': kind,
+                                             'author': source.get('author'), 'card_status': card['status'],
+                                             'review': _audit_summary(raw)}
+            print(f'{verdict} {identifier}-{phase} {found or ""}', flush=True)
+            return image['id']
+
+        def check(identifier):
+            if identifier not in controls:
+                stages[f'{identifier}-blind'] = {'status': 'SKIP', 'reason': 'Control file absent'}
+                return
+            item, = upload(client, [controls[identifier]], reverse=True)['items']
+            audit_id = item['id']
+            image_id = record(identifier, audit_id, 'blind')
+            if identifier in {'I33', 'I34', 'I35', 'I36'}:
+                client.post(f'/api/audits/{audit_id}/images/{image_id}/source',
+                            json={'reference_url': MVP_OFFICIAL[identifier][0]}).raise_for_status()
+                record(identifier, audit_id, 'provided')
+        if not controls:
+            raise ValueError('No I-numbered image files found under blind/ in the control archive')
+        for identifier in ('I16', 'I17'):
+            if identifier in selected:
+                check(identifier)
+                write_json(directory / 'diagnostics.json', {'stages': stages})
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for _ in pool.map(check, [identifier for identifier in selected if identifier not in {'I16', 'I17'}]):
+                write_json(directory / 'diagnostics.json', {'stages': stages.copy()})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=BACKEND_DIR.parent / 'test-artifacts' / 'control')
@@ -252,6 +336,8 @@ def main():
     parser.add_argument('--blind', type=Path)
     parser.add_argument('--reference', type=Path)
     parser.add_argument('--global-only', action='store_true')
+    parser.add_argument('--mvp-controls', type=Path)
+    parser.add_argument('--mvp-images', nargs='+', choices=MVP_ORDER)
     args = parser.parse_args()
     if bool(args.blind) != bool(args.reference) or (args.global_only and not args.blind):
         parser.error('--blind and --reference are required together for global A/B')
@@ -262,7 +348,7 @@ def main():
     stages = report['stages']
     try:
         controls = []
-        if not args.global_only:
+        if not args.global_only and not args.mvp_controls:
             try:
                 controls = create_controls(directory)
                 stages['fixtures'] = {'status': 'PASS', 'total': len(controls)}
@@ -272,6 +358,8 @@ def main():
                 print(f'FAIL fixtures: {exc}', flush=True)
         with TemporaryDirectory(prefix='tracemuse-acceptance-') as temporary, local_server(Path(temporary) / 'test.sqlite3') as client:
             report['build'] = client.get('/api/health').raise_for_status().json().get('build')
+            if args.mvp_controls:
+                run_mvp(client, directory, args.mvp_controls, stages, args.mvp_images or MVP_ORDER)
             cases = [
                 ('A-jpg', [directory / row['file'] for row in controls], {}, 'sha256'),
                 ('B-originals', [directory / 'originals.pptx'], {}, 'sha256'),
@@ -307,7 +395,7 @@ def main():
                 stages['E-pdf'] = {'status': 'PASS' if all(stages[label].get('pdf_status') == 'PASS'
                                                             for label, *_ in cases) else 'FAIL'}
                 print(f"{stages['E-pdf']['status']} E-pdf", flush=True)
-    except (ImportError, OSError, ValueError, TypeError, RuntimeError, KeyError, httpx.HTTPError) as exc:
+    except (ImportError, OSError, ValueError, TypeError, RuntimeError, KeyError, httpx.HTTPError, BadZipFile) as exc:
         stage = 'server' if 'fixtures' in stages else 'fixtures'
         stages[stage] = {'status': 'FAIL', 'error': str(exc)}
         print(f'FAIL {stage}: {exc}', flush=True)
