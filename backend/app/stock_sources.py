@@ -66,9 +66,10 @@ PROVIDER_ALIASES = {
     'ria novosti': 'ria', 'лори': 'lori', 'lori': 'lori', 'фотобанк лори': 'lori',
     'istock': 'istock', 'istockphoto': 'istock', 'getty images': 'getty', 'adobe stock': 'adobe',
     'shutterstock': 'shutterstock',
+    'тасс': 'tass', 'tass': 'tass', 'росконгресс': 'roscongress', 'фонд росконгресс': 'roscongress',
 }
 PROVIDER_NAMES = {key: source.name for key, source in STOCK_SOURCES.items()} | {
-    'lori': 'Фотобанк Лори', 'shutterstock': 'Shutterstock',
+    'tass': 'ТАСС', 'roscongress': 'Росконгресс',
 }
 
 
@@ -145,6 +146,15 @@ def card_from_clue(provider, asset_id):
     return None
 
 
+def _document(page_data):
+    page_data = page_data or b'<html></html>'
+    try:
+        page_data = page_data.decode('utf-8')
+    except UnicodeDecodeError:
+        pass  # fall back to the document's own charset declaration
+    return html.fromstring(page_data)
+
+
 def _editorial(page_url, page_data, declarations):
     if re.search(r'/(?:editorial|news-photo)/', urlsplit(page_url).path, re.I):
         return True
@@ -152,7 +162,7 @@ def _editorial(page_url, page_data, declarations):
         if row.get('isEditorial') is True or row.get('editorialUseOnly') is True:
             return True
     try:
-        document = html.fromstring(page_data or b'<html></html>')
+        document = _document(page_data)
         labels = document.xpath('//meta[@name="asset:usage"]/@content | '
                                 '//*[@data-testid="editorial-label" or @data-testid="editorial-use-only"]/text()')
     except (ValueError, etree.Error):
@@ -163,7 +173,7 @@ def _editorial(page_url, page_data, declarations):
 
 def _stock_credit(page_url, page_data):
     try:
-        document = html.fromstring(page_data or b'<html></html>')
+        document = _document(page_data)
     except (ValueError, etree.Error):
         return ''
     authors = set()
@@ -183,7 +193,7 @@ def _stock_credit(page_url, page_data):
 
 def _lori_card(page_url, media_url, page_data, asset_id):
     try:
-        document = html.fromstring(page_data or b'<html></html>')
+        document = _document(page_data)
     except (ValueError, etree.Error):
         return None
     title = ' '.join(document.xpath('string(//title)').split())
@@ -196,8 +206,8 @@ def _lori_card(page_url, media_url, page_data, asset_id):
                         if media_identity(urljoin(page_url, src)) == media_identity(media_url)]
     authors = [author[1].strip() for label in labels
                if (author := re.search(r'фотограф\s+(.{1,100}?)\s*/\s*Фотобанк Лори', label, re.I))]
-    editorial = bool(re.search(r'Только редакционное использование|'
-                               rf'Редакционное фото\s+{asset_id}\b', heading + ' ' + title + ' ' + text, re.I))
+    editorial_label = document.xpath('//*[normalize-space(text())="Только редакционное использование"]')
+    editorial = bool(editorial_label or re.search(rf'Редакционное фото\s+{asset_id}\b', heading + ' ' + title, re.I))
     kinds = [name for name, pattern in (('Стандартная', r'Стандартн(?:ая|ые)'), ('Расширенная', r'Расширенн(?:ая|ые)'))
              if re.search(pattern, text, re.I)]
     return editorial, next(iter(authors), ''), kinds

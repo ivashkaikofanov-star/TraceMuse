@@ -16,6 +16,7 @@ class AuditProgress:
         self.completed = set()
         self.data = {'status': 'running', 'phase': 'upload', 'files': 0, 'file_number': 0,
                      'detected': 0, 'completed': 0, 'confirmed': 0, 'unconfirmed': 0, 'errors': 0,
+                     'matched_without_terms': 0, 'incomplete': 0,
                      'links': {'processed': 0, 'pending': 0}}
 
     def update(self, **values):
@@ -27,7 +28,7 @@ class AuditProgress:
             self.active.clear()
             self.completed.clear()
             self.data.update(phase='extraction', filename=filename, file_number=position, detected=0,
-                             completed=0, confirmed=0, unconfirmed=0, errors=0,
+                             completed=0, confirmed=0, unconfirmed=0, errors=0, matched_without_terms=0, incomplete=0,
                              links={'processed': 0, 'pending': 0})
 
     def links(self, stats):
@@ -41,16 +42,18 @@ class AuditProgress:
             else:
                 self.active[identifier] = stage
 
-    def finish_image(self, identifier, *, confirmed, error):
+    def finish_image(self, identifier, *, confirmed, error, matched=False, incomplete=False):
         with self.lock:
             if identifier in self.completed:
                 return
             self.completed.add(identifier)
             self.active.pop(identifier, None)
-            self.data['completed'] += 1
+            self.data['completed'] += not incomplete
             self.data['confirmed'] += confirmed
             self.data['unconfirmed'] += not confirmed
             self.data['errors'] += error
+            self.data['matched_without_terms'] += matched and not confirmed
+            self.data['incomplete'] += incomplete
 
     def finish(self, *, result=None, message=None):
         with self.lock:

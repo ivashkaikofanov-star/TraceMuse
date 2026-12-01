@@ -184,6 +184,11 @@ def _audit_summary(audit):
             'metadata': (data.get('metadata') or {}).get('status'),
             'blocking_gaps': data.get('blocking_gaps'), 'catalogs': data.get('catalogs'),
             'watermark': data.get('watermark'), 'ocr': data.get('ocr'),
+            'queue': data.get('queue_counts', {}),
+            'matched_media': sorted({name for value in data.get('matched_media', ()) if (name := host(value))}),
+            'search_counts': {name: data[name] for name in ('raw_candidates', 'filtered_candidates', 'checked_candidates',
+                              'pending_candidates', 'deferred_candidates', 'metadata_source_leads', 'license_rejections')
+                              if name in data},
             'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
             'stage_seconds': data.get('stage_seconds', {}),
         })
@@ -243,6 +248,7 @@ def _audit_summary(audit):
         'links': {key: value for key, value in review.get('linked_check', {}).items() if key not in {'pages', 'reference'}},
     }
     return {'available': True, 'options': result.get('options', {}), 'build': result.get('build'),
+            'model': review.get('model_diagnostics') or {'status': review.get('model_status')},
             'images': items, 'metrics': metrics}
 
 

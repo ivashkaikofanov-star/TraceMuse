@@ -17,8 +17,8 @@ from .build_info import runtime_build
 from .db import connect, database_path
 from .deepseek import analyze
 from .rights import _assets, review_images
-from .reverse_search import source_url
-from .photo_license import CONFIRMED_MATCHES
+from .reverse_search import source_key, source_url
+from .photo_license import CONFIRMED_MATCHES, merge_web_evidence
 from .web_images import READ_ERRORS, _image, _match
 from .evidence import check_legal, search_sources
 from .extraction import ExtractionError, OriginalImages, SAFE_IMAGE_DECODERS, extract, jpeg_preview
@@ -388,7 +388,26 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
     if not attempts.get('items'):
         raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
     updated = attempts['items'][0]
-    if not image_reference and previous.get('source_check'):
+    if image_reference and updated.get('source_check', {}).get('status') != 'confirmed':
+        # A failed manual lookup should keep the verified copies and provenance hints already collected.
+        prior = previous.get('diagnostics') or {}
+        metadata = (prior.get('metadata') or {}).get('hints')
+        if metadata:
+            updated['diagnostics']['metadata'] = prior['metadata']
+        if prior.get('ocr'):
+            updated['diagnostics']['ocr'] = prior['ocr']
+        updated['diagnostics']['pages'] = [*prior.get('pages', []), *updated['diagnostics'].get('pages', [])]
+        for field in ('queue', 'queue_counts', 'raw_candidates', 'filtered_candidates', 'checked_candidates',
+                      'pending_candidates', 'deferred_candidates', 'metadata_source_leads'):
+            if field in prior:
+                updated['diagnostics'][field] = prior[field]
+        matches = {source_key(link['url']): link for link in previous.get('web_matches', []) if source_url(link.get('url'))}
+        for link in updated.get('web_matches', []):
+            key = source_key(link['url'])
+            matches[key] = merge_web_evidence(matches.get(key), link)
+        updated['web_matches'] = list(matches.values())
+        updated['reverse_attempts'] = previous.get('reverse_attempts', [])
+    elif not image_reference and previous.get('source_check'):
         updated['source_check'] = previous['source_check']
     if previous.get('source_evidence'):
         updated['source_evidence'] = previous['source_evidence']
@@ -413,7 +432,7 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
             break
         else:
             raise KeyError(image_id)
-        review['checked'] = sum(item.get('search_status') not in {'disabled', 'not_started'} for item in items)
+        review['checked'] = sum(item.get('search_status') == 'completed' for item in items)
         review['status'] = 'complete' if all(item.get('search_status') == 'completed' for item in items) else 'partial'
         conn.execute('UPDATE audits SET result_json = ? WHERE id = ?',
                      (json.dumps(current, ensure_ascii=False, allow_nan=False), audit_id))

@@ -25,6 +25,8 @@ PROXY_HOSTS = frozenset({
     'unsplash.com', 'www.unsplash.com', 'www.flickr.com', 'live.staticflickr.com', 'commons.wikimedia.org',
     'upload.wikimedia.org', 'thumb.wikimedia.org', 'avatars.mds.yandex.net', 'creativecommons.org',
     'riamediabank.ru', 'www.riamediabank.ru', 'img.riamediabank.ru',
+    'lori.ru', 'www.lori.ru', 'prv1.lori-images.net', 'prv2.lori-images.net',
+    'www.coca-colacompany.com', 't3.ftcdn.net',
     'istockphoto.com', 'www.istockphoto.com', 'media.istockphoto.com',
     'gettyimages.com', 'www.gettyimages.com', 'media.gettyimages.com',
     'stock.adobe.com', 'as1.ftcdn.net', 'as2.ftcdn.net',
@@ -127,9 +129,13 @@ def _response(status, headers, chunks, deadline, limit):
         return location
     if not 200 <= status < 300:
         raise FetchError(f'сайт ответил HTTP {status}',
-                         retry_after=(retry_after(headers.get('retry-after', '')) or 30) if status == 429 else 0,
+                         retry_after=(retry_after(headers.get('retry-after', '')) or 30 if status == 429
+                                      else retry_after(headers.get('retry-after', '')) if status == 503 else 0),
                          transport={'http': status, 'content_type': headers.get('content-type', '').split(';', 1)[0][:80],
                                     'access_challenge': headers.get('cf-mitigated') == 'challenge'})
+    content_type = headers.get('content-type', '').split(';', 1)[0].strip().lower()
+    if content_type in {'text/html', 'application/xhtml+xml'}:
+        limit = min(limit, 1_500_000)
     length = headers.get('content-length', '')
     if length.isascii() and length.isdecimal() and len(length) < 12 and int(length) > limit:
         raise FetchError('ответ превышает допустимый размер')
@@ -137,8 +143,7 @@ def _response(status, headers, chunks, deadline, limit):
     encoding = encoding.lower()
     if encoding not in {'', 'identity', 'gzip'}:
         raise FetchError('сайт вернул неподдерживаемое кодирование')
-    return (headers.get('content-type', '').split(';', 1)[0].strip().lower(),
-            _body(chunks, deadline, limit, encoding), headers.get('link', ''))
+    return content_type, _body(chunks, deadline, limit, encoding), headers.get('link', '')
 
 
 def _fetch_direct(parsed, addresses, deadline, limit, transport):

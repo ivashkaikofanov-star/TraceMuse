@@ -1,8 +1,19 @@
 from io import BytesIO
 
 from PIL import Image
+import pytest
 
 from app import watermark
+
+
+@pytest.mark.parametrize(('text', 'number'), [
+    ('РИА Новости 9358724', '9358724'),
+    ('РИА НОВОСТИ\nАлексей Филиппов #9337210', '9337210'),
+    ('37,554,510 ФОТОБАНК ЛОРИ', '37554510'),
+    ('Лори 0038202362', '38202362'),
+])
+def test_catalog_watermark_supports_leading_trailing_and_split_ids(text, number):
+    assert [row['id'] for row in watermark.clue_hints(text) if row['kind'] == 'asset_id'] == [number]
 
 
 def test_recognition_preserves_language_gap_and_extracts_search_clues(monkeypatch):

@@ -59,7 +59,20 @@ interface EvidenceSection {
 
 export interface ImageCard {
   id?: string
-  status: 'keep' | 'credit' | 'restricted' | 'not_found' | 'failed'
+  status: 'keep' | 'credit' | 'restricted' | 'matched_unknown' | 'metadata_hint' | 'partial' | 'not_found' | 'failed'
+  headline?: string
+  match_kind?: string
+  match_label?: string
+  media_url?: string
+  candidate_url?: string
+  agreement_url?: string
+  asset_id?: string
+  author_hint?: string
+  author_origin?: string
+  copyright_notice?: string
+  search_status?: string
+  provenance?: string
+  alternatives?: { url: string; match_kind: string }[]
   locations: string[]
   image: string | null
   source_name?: string
@@ -121,6 +134,7 @@ export interface AiProvider {
   configured: boolean
   json_mode: boolean
   tls_compatibility: boolean
+  tls_compatibility_available?: boolean
 }
 
 export interface Settings {
@@ -153,6 +167,8 @@ export interface AuditProgress {
   completed: number
   confirmed: number
   unconfirmed: number
+  matched_without_terms?: number
+  incomplete?: number
   errors: number
   active: string[]
   links: { processed: number, pending: number }

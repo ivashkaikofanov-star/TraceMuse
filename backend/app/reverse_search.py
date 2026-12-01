@@ -74,12 +74,17 @@ def _match(title, page, thumbnail=None):
             'thumbnail': _url(thumbnail) or ''}
 
 
-def _unique(matches):
+def _unique(matches, *, limit=MAX_RESULTS, media_aware=False):
     unique = {}
     for row in matches:
-        if row:
-            unique.setdefault(source_key(row['url']), row)
-    return list(unique.values())[:MAX_RESULTS]
+        if not row:
+            continue
+        page = source_key(row['url']) if row.get('url') else None
+        key = (page, row.get('original_image'), row.get('thumbnail')) if media_aware else page
+        first = unique.setdefault(key, row.copy())
+        if positions := row.get('positions'):
+            first['positions'] = sorted(set(first.get('positions', ())) | set(positions))
+    return list(unique.values())[:limit]
 
 
 def source_url(value, *, reverse=False):
@@ -151,7 +156,7 @@ def license_links(matches):
         ))
         ranked.append((not card, priority, row | {'url': url}))
     ranked.sort(key=lambda item: item[:2])
-    return _unique([row for _, _, row in ranked])
+    return _unique([row for _, _, row in ranked], limit=None, media_aware=True)
 
 
 def _http_status(code):
@@ -207,15 +212,21 @@ async def _search_yandex(image_path):
                     return [], {'mode': mode}
                 raise SearchError('unavailable', 'Яндекс вернул страницу в неожиданном формате.') from None
     matches = []
-    for row in result.raw[:MAX_RESULTS]:
-        if match := _match(row.title, row.url, row.thumbnail):
-            media = row.origin.get('originalImage')
-            if isinstance(media, dict) and (original := _url(media.get('url'))):
-                match['original_image'] = original
-            if description := _plain(row.content, 160):
-                match['description'] = description
-            matches.append(match)
-    return _unique(matches), {'mode': mode}
+    for position, row in enumerate(result.raw, 1):
+        media = row.origin.get('originalImage')
+        original = _url(media.get('url')) if isinstance(media, dict) else None
+        thumbnail = _url(row.thumbnail) or ''
+        match = _match(row.title, row.url, thumbnail)
+        if not match and (original or thumbnail):
+            match = {'url': '', 'title': _plain(row.title, 180), 'thumbnail': thumbnail}
+        if not match:
+            continue
+        if original:
+            match['original_image'] = original
+        if description := _plain(row.content, 160):
+            match['description'] = description
+        matches.append(match | {'positions': [position]})
+    return _unique(matches, limit=None, media_aware=True), {'mode': mode, 'raw_candidates': len(result.raw)}
 
 
 def _yandex(image_path):
@@ -243,6 +254,8 @@ def _lens(image_path):
         'not_configured': 'Для Google Lens требуется установить Chromium.',
         'missing_dependency': 'В окружении Google Lens отсутствует google-lens-pro или его зависимость.',
         'no_usable_results': 'Google Lens вернул только служебные ссылки.',
+        'navigation_failed': 'После загрузки не появилась страница результатов Google Lens.',
+        'access_limited': 'Google Lens ограничил автоматический доступ.',
         'captcha': 'Google Lens запросил капчу.',
         'access_denied': 'Google Lens ограничил автоматический доступ (HTTP 403).',
         'rate_limited': 'Google Lens ограничил частоту запросов.',
@@ -253,7 +266,7 @@ def _lens(image_path):
     if status in messages:
         reason = 'not_configured' if status == 'missing_dependency' else status
         wait = 120 if status in {'certificate_error', 'not_configured', 'missing_dependency', 'access_denied'} else (
-            60 if status in {'rate_limited', 'captcha'} else 0)
+            60 if status in {'rate_limited', 'captcha', 'access_limited'} else 0)
         raise SearchError(reason, messages[status], wait, details=details)
     matches = _unique([_match(row.get('title'), url, row.get('thumbnail'))
                        for row in payload['matches'][:MAX_RESULTS] if isinstance(row, dict)
@@ -430,7 +443,8 @@ def search_image(image_path: str | Path) -> list[dict[str, str]]:
     path = Path(image_path).resolve(strict=True)
     if not path.is_file():
         raise IsADirectoryError(path)
-    return [{field: row[field] for field in ('title', 'url', 'thumbnail')} for row in _lookup(path).matches]
+    return [{'title': row['title'], 'url': row.get('url') or row.get('original_image') or row['thumbnail'],
+             'thumbnail': row['thumbnail']} for row in _lookup(path).matches]
 
 
 def search_previews(previews: dict[str, bytes], *, provider: str | None = None) -> dict[str, SearchResult]:

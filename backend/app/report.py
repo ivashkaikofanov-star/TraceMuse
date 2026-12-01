@@ -130,8 +130,23 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
             if card['status'] == 'failed':
                 section.append(Paragraph('Поиск не удалось осуществить.', body))
             elif card['status'] == 'not_found':
-                section.append(Paragraph('<b>Источник лицензии:</b> Не найден.', body))
-            else:
+                section.append(Paragraph('<b>Совпадение не найдено.</b>', body))
+                section.append(Paragraph('<b>Источник лицензии:</b> Не найден.', quiet))
+            elif card['status'] in {'matched_unknown', 'metadata_hint', 'partial'}:
+                section.append(Paragraph(f'<font color="#f18a58"><b>{_text(card["headline"])}</b></font>', body))
+                for key, label in (('source_url', 'Источник совпадения'), ('media_url', 'Совпавшее изображение'),
+                                   ('candidate_url', 'Карточка материала для проверки'), ('agreement_url', 'Общее соглашение площадки')):
+                    if link := card.get(key):
+                        caption = card.get('source_name', label) if key in {'source_url', 'media_url'} else label
+                        section.append(Paragraph(f'<b>{label}:</b> <link href={quoteattr(link)} color="#f18a58">'
+                                                 f'<u>{_text(caption)}</u></link>', body))
+                for key, label in (('asset_id', 'Материал'), ('match_label', 'Совпадение'),
+                                   ('author_hint', 'Сведения об авторе'), ('copyright_notice', 'Уведомление о правах'),
+                                   ('explanation', 'Пояснение'), ('action', 'Действие')):
+                    if value := card.get(key):
+                        origin = f' ({_text(card["author_origin"])})' if key == 'author_hint' and card.get('author_origin') else ''
+                        section.append(Paragraph(f'<b>{label}:</b> {_text(value)}{origin}', body))
+            elif card['status'] in {'keep', 'credit', 'restricted'}:
                 url = quoteattr(card['source_url'])
                 label = _text(card['source_name'])
                 section.extend([

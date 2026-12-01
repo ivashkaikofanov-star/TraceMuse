@@ -3,7 +3,7 @@ from urllib.parse import quote
 
 from app.media_metadata import metadata_hints, repair_mojibake
 from app.photo_license import merge_material, merge_web_evidence
-from app.stock_sources import card_identity, media_identity
+from app.stock_sources import card_identity, catalog_conditions, media_identity
 
 
 def test_ria_metadata_builds_card_from_iptc_object_name():
@@ -50,3 +50,18 @@ def test_mojibake_is_repaired_without_damaging_the_rest():
     raw = f'Авторы / {damaged} / Émilie https://lori.ru/1608469'
     assert repair_mojibake(raw) == expected
     assert repair_mojibake(expected) == expected
+    assert repair_mojibake('Åãîð Àëååâ/ÒÀÑÑ') == 'Егор Алеев/ТАСС'
+    assert repair_mojibake('François, Émilie') == 'François, Émilie'
+
+
+def test_lori_editorial_policy_requires_official_bound_preview():
+    card = 'https://lori.ru/6789123'
+    image = 'https://prv2.lori-images.net/forest-006789123-preview.jpg'
+    document = ('<title>Редакционное фото 6789123, фотограф Тестовый Автор / Фотобанк Лори</title>'
+                '<section>Лицензии для этого изображения</section>').encode()
+    evidence = catalog_conditions(card, image, document, [])
+    assert evidence['license']['kind'] == 'editorial_only' and evidence['asset_id'] == '6789123'
+    assert evidence['author'] == 'Тестовый Автор'
+    assert not catalog_conditions(card, image.replace('6789123', '6789124'), document, [])
+    assert not catalog_conditions(card, image.replace('prv2.lori-images.net', 'example.com'), document, [])
+    assert not catalog_conditions(card, image, b'<html>No material-specific conditions</html>', [])

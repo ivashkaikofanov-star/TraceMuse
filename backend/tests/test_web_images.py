@@ -11,6 +11,18 @@ from app.public_web import FetchError, PublicResponse
 from app.reverse_search import SearchResult
 
 
+def test_ria_gallery_credits_are_bound_to_their_own_photo():
+    document = b''.join((f'<div class="photoview__open"><img src="/images/{identifier}.jpg">'
+                         f'<a href="https://riamediabank.ru/images/item/{identifier}"></a>'
+                         f'<span class="photoview__copyright">RIA / {author}</span></div>').encode()
+                        for identifier, author in [('1029384', 'Anna'), ('5647382', 'Ivan')])
+    page = PublicResponse('https://ria.ru/gallery.html', 'text/html', document)
+    gallery = web_images._ria_gallery(page)
+    assert gallery['https://ria.ru/images/1029384.jpg']['author_hint'] == 'Anna'
+    assert gallery['https://ria.ru/images/5647382.jpg']['author_hint'] == 'Ivan'
+    assert gallery['https://ria.ru/images/5647382.jpg']['source_leads'] == ['https://riamediabank.ru/media/5647382.html']
+
+
 def raster(tmp_path):
     picture = Image.new('RGB', (360, 240), '#76cce1')
     draw = ImageDraw.Draw(picture)
@@ -99,7 +111,9 @@ def test_blind_search_distinguishes_search_candidates_and_confirmed_resize(tmp_p
     monkeypatch.setattr(rights, 'search_previews', reverse)
     review = rights.review_images(ex, 'commercial', True, False, previews, report_previews=previews)
     item, = review['items']
-    confirmed, failed = item['web_matches']
+    matches = {link['url']: link for link in item['web_matches']}
+    confirmed, failed = matches[found], matches[unavailable]
+    assert matches[photo]['match_kind'] == 'transformed'
     assert [attempt['provider'] for attempt in item['reverse_attempts']] == ['Яндекс', 'Google Lens']
     assert confirmed['url'] == found and confirmed['match_kind'] == 'transformed'
     assert failed['verification'] == 'unavailable' and '403' in failed['reason']

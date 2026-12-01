@@ -45,7 +45,7 @@ def test_yandex_supports_upload_and_recognizes_response_types(monkeypatch, tmp_p
                         lambda _: pytest.fail('fallback ran after results') if response == 'normal' else [])
     result = reverse_search._lookup(file)
     assert result.attempts[0]['status'] == status
-    assert result.matches == ([MATCH] if response == 'normal' else [])
+    assert result.matches == ([MATCH | {'positions': [1]}] if response == 'normal' else [])
 
 
 def test_fallback_chain_ignores_paid_engine_even_with_old_environment(monkeypatch, tmp_path):
@@ -115,26 +115,31 @@ def test_lens_does_not_count_google_service_links(monkeypatch, tmp_path, worker_
 
 
 def test_lens_collects_late_publisher_cards(monkeypatch):
-    clock = iter((0, 0, 0, 0.1, 0.1, 0.2, 0.2, 1.1))
-    monkeypatch.setattr('lens_worker.monotonic', lambda: next(clock))
-    pages = iter([['https://ai.google/responsibility/'], ['https://example.org/photo'],
-                  ['https://example.org/later'], []])
+    clock = [0.0]
+    monkeypatch.setattr('lens_worker.monotonic', lambda: clock[0])
+    home = SimpleNamespace(url='https://www.google.com/', content=lambda: pytest.fail('Google home was parsed'))
+    address = 'https://www.google.com/search?vsrid=fixture'
+    frames = SimpleNamespace(url=address, content=lambda: 'data-item-id https://example.org/photo')
+    popup = SimpleNamespace(frames=[frames])
+    page = SimpleNamespace(frames=[home])
+    page.context = SimpleNamespace(pages=[page])
 
-    class Page:
-        waits = []
+    def wait(delay):
+        clock[0] += delay / 1000
+        if clock[0] >= 0.1 and popup not in page.context.pages:
+            page.context.pages.append(popup)
+        if clock[0] >= 0.2:
+            frames.content = lambda: 'data-item-id https://example.org/later'
 
-        def content(self):
-            return next(pages)
-
-        def wait_for_timeout(self, delay):
-            self.waits.append(delay)
-
-    page = Page()
+    page.wait_for_timeout = wait
+    details = {}
     matches, _ = _wait_for_publisher_matches(
-        page, 1000, 100, lambda links: ([SimpleNamespace(link=url) for url in links if _is_publisher_link(url)], None)
+        page, 950, 100, lambda html: ([SimpleNamespace(link=url) for url in html.split() if _is_publisher_link(url)], None),
+        details, RuntimeError,
     )
     assert [row.link for row in matches] == ['https://example.org/photo', 'https://example.org/later']
-    assert len(page.waits) == 3
+    assert details['result_page'] and details['pages_seen'] == 2
+    assert not _is_publisher_link('https://about.google/products/')
 
 
 def test_saucenao_returns_only_public_candidates_and_sanitized_quota(monkeypatch, tmp_path):

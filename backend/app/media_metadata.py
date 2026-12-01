@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 from .evidence import _plain
 from .public_web import public_url
-from .stock_sources import PROVIDER_NAMES, card_from_clue, provider_key
+from .stock_sources import PROVIDER_NAMES, STOCK_SOURCES, card_from_clue, provider_key
 
 SUPPLIER_FIELDS = ('ImageSupplier', 'Credit', 'Source')
 ID_FIELDS = ('ImageSupplierImageID', 'ObjectName', 'Identifier', 'Title')
@@ -17,6 +17,7 @@ LABEL_FIELDS = ('Title', 'Description', 'ImageDescription', 'ObjectName', 'Capti
 URL = re.compile(r'https?://[^\s<>"\x27]+', re.I)
 DAMAGED = re.compile(r'(?:[ÐÑÃÂ][^\x00-\x7F\u0400-\u052F\s])+')
 MARKERS = frozenset('ÐÑÃÂ')
+LEGACY_CYRILLIC = re.compile(r'(?<!\w)[À-ÿ]{3,}(?!\w)')
 
 
 def repair_mojibake(value):
@@ -32,7 +33,17 @@ def repair_mojibake(value):
                 return restored
         return damaged
 
-    return DAMAGED.sub(replace, value) if isinstance(value, str) else value
+    def replace_legacy(match):
+        word = match[0]
+        try:
+            restored = word.encode('latin1').decode('cp1251')
+        except UnicodeError:
+            return word
+        return restored if re.fullmatch(r'[А-Яа-яЁё]{3,}', restored) else word
+
+    if not isinstance(value, str):
+        return value
+    return LEGACY_CYRILLIC.sub(replace_legacy, DAMAGED.sub(replace, value))
 
 
 def metadata_values(value, depth=0):
@@ -86,12 +97,25 @@ def metadata_hints(metadata):
                            for value in metadata_values(metadata.get(field)))
     assets = _asset_hints(metadata, providers)
     addresses = dict.fromkeys(entry['url'] for entry in assets)
+    agreement = ''
     for field in URL_FIELDS:
         for value in metadata_values(metadata.get(field)):
             for raw in URL.findall(value):
-                if (url := public_url(raw.rstrip('.,;)]}'))) and urlsplit(url).hostname != 'creativecommons.org':
+                if not (url := public_url(raw.rstrip('.,;)]}'))):
+                    continue
+                parsed = urlsplit(url)
+                if parsed.hostname == 'creativecommons.org':
+                    continue
+                for source in STOCK_SOURCES.values():
+                    terms = urlsplit(source.terms)
+                    if terms.hostname == parsed.hostname and terms.path.rstrip('/') == parsed.path.rstrip('/'):
+                        agreement = source.terms
+                        break
+                else:
                     addresses.setdefault(url, None)
     result = {'source_leads': list(addresses)[:12], 'asset_hints': assets[:12]}
+    if agreement:
+        result['agreement_url'] = agreement
     if len(providers) == 1:
         result['provider_hint'] = PROVIDER_NAMES[providers[0]]
     if len(assets) == 1:

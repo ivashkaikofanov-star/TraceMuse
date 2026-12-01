@@ -176,7 +176,8 @@ def test_progress_reports_actual_active_stage_and_survives_new_request(isolated_
         assert posted.status_code == 201
         recovered = session.get('/api/audit-progress/' + identity).json()
         assert recovered['status'] == 'done' and recovered['result'] == posted.json()
-        assert recovered['completed'] == recovered['unconfirmed'] == 1 and recovered['active'] == []
+        assert recovered['completed'] == 0 and recovered['incomplete'] == recovered['unconfirmed'] == 1
+        assert recovered['active'] == []
 
 
 def test_source_presentation_verifies_link_without_granting_permission(isolated_data, monkeypatch):
@@ -220,8 +221,46 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         assert len(list(upload_directory().glob('*.bin'))) == 1
         pdf = PdfReader(BytesIO(session.get(audit_url + '/report.pdf').content))
         text = ''.join(page.extract_text() for page in pdf.pages)
-        assert 'Источник лицензии: Не найден.' in text
+        assert 'Изображение найдено. Условия не подтверждены.' in text
         assert 'reference' not in text
+
+
+def test_pdf_distinguishes_new_partial_states_and_older_audits():
+    from app.image_report import image_cards
+    from app.report import render_pdf
+
+    source = 'https://lori.ru/1608469'
+    copy = 'https://publisher.example.org/exact.jpg'
+    items = [
+        {'id': 'I1', 'web_matches': [{'url': copy, 'match_kind': 'bytes', 'source_type': 'direct_media',
+                                     'source_leads': [source], 'author_hint': 'Пример автора'}]},
+        {'id': 'I2', 'diagnostics': {'metadata': {'hints': {'source_leads': [source], 'asset_id_hint': '1608469'}}}},
+        {'id': 'I3', 'search_status': 'partial'}, {'id': 'I4'},
+    ]
+    review = {'items': items}
+    cards = image_cards(review)
+    assert [card['status'] for card in cards] == ['matched_unknown', 'metadata_hint', 'partial', 'not_found']
+    assert all('author' not in card and 'license' not in card for card in cards)
+    pdf = PdfReader(BytesIO(render_pdf({'filename': 'Test.pptx', 'result': {'image_review': review}})))
+    text = ' '.join(page.extract_text() for page in pdf.pages)
+    for label in ('Изображение найдено. Условия не подтверждены.', 'Найдены сведения для проверки.',
+                  'Поиск выполнен частично.', 'Источник лицензии: Не найден.'):
+        assert label in text
+    urls = {annotation.get_object().get('/A', {}).get('/URI')
+            for page in pdf.pages for annotation in page.get('/Annots', [])}
+    assert {source, copy} <= urls
+
+
+def test_card_prefers_a_repeated_ocr_identifier_to_a_conflicting_filename():
+    from app.image_report import image_cards
+
+    review = {'items': [{'search_status': 'partial', 'diagnostics': {
+        'queue': [{'url': 'https://lori.ru/1234567', 'origins': ['indexed_filename']}],
+        'ocr': {'extended': {'hints': [{'kind': 'asset_id', 'id': '7654321', 'provider': 'Лори', 'support': 2}]}},
+    }}]}
+    card, = image_cards(review)
+    assert card['status'] == 'metadata_hint' and card['asset_id'] == '7654321'
+    assert 'license' not in card
 
 
 def test_online_upload_runs_reverse_search_by_default(isolated_data, monkeypatch):

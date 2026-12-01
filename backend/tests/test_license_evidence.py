@@ -104,7 +104,10 @@ def test_exiftool_uses_image_bound_rights_statement(monkeypatch, statement_text,
     assert result['source'] == 'ExifTool · IPTC/XMP'
     assert result['url'] == terms
     assert ('conflict' if result.get('conflict') else result.get('license', {}).get('kind')) == expected
-    assert result['author'] == 'Alice'
+    if expected == 'cc_by':
+        assert result['author'] == 'Alice'
+    else:
+        assert 'author' not in result and result['metadata_hints']['author_hint'] == 'Alice'
 
 
 def test_metadata_conflicts_and_cannot_grant_rights_via_unrelated_site(monkeypatch):

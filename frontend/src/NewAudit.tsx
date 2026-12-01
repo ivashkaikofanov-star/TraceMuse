@@ -301,7 +301,7 @@ export function NewAudit({ maxUploadMb, maxFiles = 10, onOpen }: {
             {progress.detected > 0 && <>
               <progress value={progress.completed} max={progress.detected} aria-label="Проверенные изображения" />
               <p>Проверено {progress.completed} из {progress.detected} · Активно {progress.active.length}</p>
-              <p className="muted">Условия установлены у {progress.confirmed} · Без подтверждения {progress.unconfirmed} · Технические ошибки {progress.errors}</p>
+              <p className="muted">Условия установлены у {progress.confirmed} · Совпадения без условий {progress.matched_without_terms ?? 0} · Неполные проверки {progress.incomplete ?? 0}</p>
             </>}
             {progress.active.length > 0 && <p className="muted">{[...new Set(progress.active.map(stage => imageStages[stage] ?? stage))].join(' · ')}</p>}
             {(progress.links.processed > 0 || progress.links.pending > 0) && <p className="muted">

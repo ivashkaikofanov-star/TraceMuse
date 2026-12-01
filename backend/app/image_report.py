@@ -3,13 +3,14 @@
 import re
 from typing import Literal, NotRequired, TypedDict
 
-from .photo_license import CONFIRMED_MATCHES
+from .photo_license import CONFIRMED_MATCHES, match_strength
 from .public_web import public_url
-from .reverse_search import source_url
+from .reverse_search import source_key, source_url
+from .stock_sources import card_from_clue, card_identity
 
 
 class ImageCard(TypedDict):
-    status: Literal['keep', 'credit', 'restricted', 'not_found', 'failed']
+    status: Literal['keep', 'credit', 'restricted', 'matched_unknown', 'metadata_hint', 'partial', 'not_found', 'failed']
     locations: list[str]
     id: NotRequired[str]
     image: str | None
@@ -23,6 +24,19 @@ class ImageCard(TypedDict):
     credit: NotRequired[str]
     source_check: NotRequired[dict]
     source_evidence: NotRequired[bool]
+    headline: NotRequired[str]
+    match_kind: NotRequired[str]
+    match_label: NotRequired[str]
+    media_url: NotRequired[str]
+    candidate_url: NotRequired[str]
+    agreement_url: NotRequired[str]
+    asset_id: NotRequired[str]
+    author_hint: NotRequired[str]
+    author_origin: NotRequired[str]
+    copyright_notice: NotRequired[str]
+    search_status: NotRequired[str]
+    provenance: NotRequired[str]
+    alternatives: NotRequired[list[dict]]
 
 
 def _location(value: str) -> str:
@@ -37,12 +51,100 @@ def _location(value: str) -> str:
     return ' · '.join(parts)
 
 
-def _search_produced_evidence(item):
+MATCH_LABELS = {'bytes': 'Побайтовое (SHA-256)', 'pixels': 'По пикселям',
+                'transformed': 'После изменения размера или обработки'}
+
+
+def _partial_card(card, item):
     diagnostics = item.get('diagnostics') or {}
-    return (any(link.get('verification') in {'verified', 'possible'} for link in item.get('web_matches', []))
-            or any(page.get('status') in {'matched', 'checked'} for page in diagnostics.get('pages', []))
-            or any(attempt.get('status') in {'found', 'no_results'} for attempt in item.get('reverse_attempts', []))
-            or diagnostics.get('commons') in {'checked', 'no_match', 'file_matched', 'licence_confirmed'})
+    hints = (diagnostics.get('metadata') or {}).get('hints') or {}
+    matches = [match for match in item.get('web_matches', [])
+               if match.get('match_kind') in CONFIRMED_MATCHES and source_url(match.get('url'))]
+    matches.sort(key=lambda match: (match.get('provenance') == 'official_catalog',
+                                    bool(match.get('asset_id')), match_strength(match),
+                                    bool(match.get('author_hint') or match.get('author'))), reverse=True)
+    match = matches[0] if matches else {}
+    if match:
+        match_label = MATCH_LABELS[match['match_kind']]
+        if match['match_kind'] == 'bytes' and 'SHA-1' in (match.get('match') or ''):
+            match_label = 'Побайтовое (SHA-1)'
+        card.update(status='matched_unknown', headline='Изображение найдено. Условия не подтверждены.',
+                    match_kind=match['match_kind'], match_label=match_label,
+                    source_name=match.get('provider_hint') or match.get('publisher') or match.get('title') or 'Совпавшее изображение',
+                    explanation=(item.get('rights') or {}).get('detail') or 'Подтверждена копия изображения.',
+                    action='Откройте карточку материала или уточните условия у правообладателя.')
+        if match.get('source_type') == 'direct_media':
+            card['media_url'] = source_url(match.get('media_url') or match.get('url'))
+            if match.get('provider_hint') and match.get('official_media'):
+                card['source_name'] = f'{match["provider_hint"]} CDN'
+        else:
+            card['source_url'] = source_url(match.get('url'))
+        if provenance := match.get('provenance'):
+            card['provenance'] = provenance
+        if agreement := public_url(match.get('agreement_url')):
+            card['agreement_url'] = agreement
+        alternatives = [{'url': source_url(other['url']), 'match_kind': other['match_kind']}
+                        for other in matches[1:4]]
+        if alternatives:
+            card['alternatives'] = alternatives
+    combined = {**hints, **(match.get('metadata_hints') or {})}
+    if not card.get('agreement_url') and (agreement := public_url(combined.get('agreement_url'))):
+        card['agreement_url'] = agreement
+    ocr = diagnostics.get('ocr') or {}
+    ocr_hints = [*ocr.get('hints', []), *(ocr.get('extended') or {}).get('hints', [])]
+    ocr_assets = [hint for hint in ocr_hints if hint.get('kind') == 'asset_id']
+    leads = [*match.get('source_leads', []), *combined.get('source_leads', [])]
+    indexed_cards = {entry['url'] for entry in diagnostics.get('queue', [])
+                     if 'indexed_filename' in entry.get('origins', [entry.get('reason')]) and card_identity(entry.get('url'))}
+    ocr_cards = [(address, hint.get('support', 1)) for hint in ocr_assets
+                 if (address := card_from_clue(hint['provider'], hint['id']))]
+    leads.extend(url for url, _ in ocr_cards if url in indexed_cards)
+    leads.extend(url for url, support in ocr_cards if support > 1)
+    if len(indexed_cards) == 1:
+        leads.extend(indexed_cards)
+    leads.extend(url for url, _ in ocr_cards)
+    leads = [clean for value in leads if (clean := source_url(value, reverse=True))
+             and (card_identity(clean) or not re.search(r'\.(?:jpe?g|png|webp|gif|svg)(?:[?#]|$)', clean, re.I))]
+    candidate = next((url for url in leads if card_identity(url)), next(iter(leads), None))
+    if candidate:
+        card['candidate_url'] = candidate
+        target = source_key(candidate)
+        unavailable = [page for page in diagnostics.get('pages', []) if source_url(page.get('url'))
+                       and source_key(page['url']) == target and page.get('status') == 'unavailable']
+        if match and unavailable:
+            http = (unavailable[-1].get('transport') or {}).get('http')
+            reason = f' (HTTP {http})' if http else ''
+            card['explanation'] = f'Карточка материала недоступна{reason}. Индивидуальные условия не проверены.'
+    identity = card_identity(candidate) if candidate else None
+    ocr_ids = {hint['id'] for hint in ocr_assets}
+    if asset_id := (match.get('asset_id') or combined.get('asset_id_hint') or (identity and identity[1])
+                    or (next(iter(ocr_ids)) if len(ocr_ids) == 1 else None)):
+        card['asset_id'] = asset_id
+    if hint := match.get('author_hint') or combined.get('author_hint'):
+        card['author_hint'] = hint
+        card['author_origin'] = ('метаданные совпавшего файла' if match.get('author_hint')
+                                 or (match.get('metadata_hints') or {}).get('author_hint') else 'метаданные файла')
+    elif author := match.get('author'):
+        card['author_hint'], card['author_origin'] = author, 'страница совпадения'
+    elif author := next((entry.get('value') for entry in ocr_hints
+                         if entry.get('kind') == 'author' and entry.get('value')), None):
+        card['author_hint'], card['author_origin'] = author, 'OCR'
+    if notice := combined.get('copyright_notice'):
+        card['copyright_notice'] = notice
+    if not match and any(card.get(key) for key in ('candidate_url', 'asset_id', 'author_hint', 'copyright_notice')):
+        headline = ('Обнаружены авторские сведения.' if card.get('author_hint') or card.get('copyright_notice')
+                    else 'Найдены сведения для проверки.')
+        card.update(status='metadata_hint', headline=headline,
+                    explanation='Изображение и применимые условия пока не подтверждены.',
+                    action='Сверьте изображение и условия использования по карточке материала.')
+    elif not match and item.get('search_status') in {'partial', 'budget_exhausted'}:
+        card.update(status='partial', headline='Поиск выполнен частично.',
+                    explanation='Часть источников осталась недоступной или не была проверена.',
+                    action='Повторите поиск или укажите ссылку на источник.')
+    elif not match and (item.get('search_status') in {'failed', 'disabled', 'not_started'}
+                        or ('search_status' not in item and item.get('failed')
+                            and item.get('reverse_search') == 'unavailable')):
+        card['status'] = 'failed'
 
 
 def image_cards(review: dict) -> list[ImageCard]:
@@ -55,6 +157,8 @@ def image_cards(review: dict) -> list[ImageCard]:
         }
         if item.get('id'):
             card['id'] = item['id']
+        if item.get('search_status'):
+            card['search_status'] = item['search_status']
         if source_check := item.get('source_check'):
             card['source_check'] = source_check
         if item.get('source_evidence'):
@@ -88,15 +192,14 @@ def image_cards(review: dict) -> list[ImageCard]:
                 card['license_url'] = terms
             if author := source.get('author'):
                 card['author'] = author
+            for key in ('asset_id', 'match_kind', 'provenance'):
+                if source.get(key):
+                    card[key] = source[key]
             card['explanation'] = ' '.join(
                 value for value in (rights.get('detail'), rights.get('changes'), rights.get('warning')) if value
             )
-        elif item.get('search_status') in {'failed', 'disabled', 'not_started', 'budget_exhausted'} or (
-            item.get('search_status') == 'partial' and not _search_produced_evidence(item)
-        ) or (
-            'search_status' not in item and item.get('failed') and item.get('reverse_search') == 'unavailable'
-        ):
-            card['status'] = 'failed'
+        else:
+            _partial_card(card, item)
         cards.append(card)
     def placement(card: ImageCard):
         first = card['locations'][0] if card['locations'] else ''

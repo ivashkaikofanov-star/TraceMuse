@@ -502,6 +502,7 @@ a, button, input, summary { outline-offset: 4px; }
 .license-card + .license-card { border-top: 1px solid var(--line); }
 .license-card img { display: block; max-width: 100%; max-height: 480px; margin: 0 auto 12px; object-fit: contain; }
 .license-card p { margin: 7px 0; }
+.license-card .license-finding { color: var(--orange-light); }
 .license-card .license-location { text-align: center; font-size: .875rem; margin: 8px 0 16px; }
 .license-credit { margin-top: 12px; }
 .source-actions { display: grid; gap: 12px; margin-top: 16px; }

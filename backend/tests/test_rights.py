@@ -270,7 +270,14 @@ def test_confirmed_evidence_cache_and_bypass(monkeypatch, tmp_path):
 
 
 def test_partial_search_is_not_a_negative_licence_result():
-    assert image_cards({'items': [{'search_status': 'partial'}]})[0]['status'] == 'failed'
+    assert image_cards({'items': [{'search_status': 'partial'}]})[0]['status'] == 'partial'
+
+
+def _record_checked_urls(checked):
+    def check(_asset, _previews, urls, *_args, **_kwargs):
+        checked.extend(urls)
+        return {'pages': [{'url': url, 'status': 'checked'} for url in urls]}
+    return check
 
 
 def test_irrelevant_page_error_is_nonblocking_but_known_source_denial_remains():
@@ -297,10 +304,10 @@ def test_reverse_checks_indexed_media_even_when_the_search_page_is_filtered(monk
         SHA256: SearchResult('found', [match], [], 'yandex'),
     })
     checked = []
-    monkeypatch.setattr(rights, '_check_pages', lambda _asset, _previews, urls, *_args, **_kwargs: checked.extend(urls))
+    monkeypatch.setattr(rights, '_check_pages', _record_checked_urls(checked))
     state = rights._state()
     rights._reverse({'sha256': SHA256}, b'image', {}, state, rights.AuditWeb(), 'yandex')
-    assert checked == [media]
+    assert checked == [media, match['thumbnail']]
     assert state['materials'] == []
 
 
@@ -327,9 +334,58 @@ def test_numeric_commons_path_is_checked_before_general_search_results(monkeypat
         SHA256: SearchResult('found', [other, match], [{'provider': 'yandex', 'status': 'found'}], 'yandex'),
     })
     checked = []
-    monkeypatch.setattr(rights, '_check_pages', lambda _asset, _previews, urls, *_args, **_kwargs: checked.extend(urls))
+    monkeypatch.setattr(rights, '_check_pages', _record_checked_urls(checked))
     state = rights._state()
     rights._reverse({'sha256': SHA256}, b'image', {}, state, rights.AuditWeb(), 'yandex')
-    assert checked == ['https://commons.wikimedia.org/wiki/File:Desk_Light.jpg', other['url']]
+    assert checked == ['https://commons.wikimedia.org/wiki/File:Desk_Light.jpg', other['url'], media]
     assert state['attempts'][0]['indexed_sources'] == 1
     assert not state['materials']
+
+
+def test_reverse_promotes_a_lori_filename_from_late_index_results(monkeypatch):
+    ordinary = [{'url': f'https://example.org/p/{index}', 'title': 'Image', 'positions': [index]}
+                for index in range(1, 259)]
+    late = {'url': '', 'original_image': 'https://publisher.example.org/upload/lori-0001608469-landscape.jpg',
+            'title': 'Image', 'positions': [259]}
+    monkeypatch.setattr(rights, 'search_previews', lambda *_args, **_kwargs: {
+        SHA256: SearchResult('found', [*ordinary, late], [{'provider': 'yandex', 'status': 'found'}], 'yandex'),
+    })
+    checked = []
+    monkeypatch.setattr(rights, '_check_pages', _record_checked_urls(checked))
+    state = rights._state()
+    rights._reverse({'sha256': SHA256}, b'image', {}, state, rights.AuditWeb(), 'yandex')
+    assert checked[0] == 'https://lori.ru/1608469' and len(checked) == 260
+    assert state['queue'][rights.source_key(checked[0])]['positions'] == [259]
+    assert not state['materials']
+
+
+def test_source_queue_defers_429_but_never_repeats_403(monkeypatch):
+    from time import monotonic
+
+    slow, denied, normal = (f'https://{kind}.example.org/image' for kind in ('wait', 'denied', 'normal'))
+    calls = []
+
+    def check(_asset, _previews, urls, *_args, **_options):
+        pages = []
+        for url in urls:
+            if url == slow and url not in calls:
+                status, transport = 'unavailable', {'http': 429, 'retry_at': monotonic() + 20}
+            elif url == denied:
+                status, transport = 'unavailable', {'http': 403, 'retry_at': monotonic() + 20}
+            else:
+                status, transport = 'checked', {}
+            calls.append(url)
+            pages.append({'url': url, 'status': status, 'transport': transport})
+        return {'pages': pages}
+
+    monkeypatch.setattr(rights, '_check_pages', check)
+    state = rights._state()
+    for url in (slow, denied, normal):
+        rights._enqueue_source(state, url, 'page', 1, 'yandex', 'indexed_page')
+    rights._drain_sources({}, {}, state, None, monotonic() + 1)
+    slow_task = state['queue'][rights.source_key(slow)]
+    assert slow_task['status'] == 'deferred' and calls == [slow, denied, normal]
+    slow_task['retry_at'] = monotonic() - 1
+    rights._drain_sources({}, {}, state, None, monotonic() + 1)
+    assert slow_task['status'] == 'checked' and slow_task['attempts'] == 2
+    assert calls == [slow, denied, normal, slow]
