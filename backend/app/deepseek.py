@@ -33,9 +33,15 @@ PROVIDERS = {
 EXTERNAL = {'custom', 'external_legacy'}
 
 
+def _legacy_tls_available() -> bool:
+    return settings.app_env in {'local', 'development'} and not settings.external_api_ca_file.strip()
+
+
 def legacy_tls_compatibility() -> bool:
-    return (settings.app_env in {'local', 'development'} and not settings.mai_tls_verify
-            and not settings.external_api_ca_file.strip())
+    if not _legacy_tls_available():
+        return False
+    saved = _read_settings('mai_tls_compatibility', None)
+    return not settings.mai_tls_verify if saved is None else saved is True
 
 
 SYSTEM_PROMPT = """Ты помогаешь редактору понять уже собранные данные TraceMuse.
@@ -89,10 +95,9 @@ def provider_choices():
 
 
 def provider_override() -> str | None:
-    # The process environment overrides saved selections. A legacy .env entry also
-    # has this priority for compatibility with installations that predate SQLite.
+    # Only the process environment locks the selection.
     value = os.getenv('AI_PROVIDER', '').strip().lower()
-    if value == 'mai' or (not value and settings.ai_provider == 'mai'):
+    if value == 'mai':
         return _legacy_profile()
     return value if value in {'off', *provider_choices()} else None
 
@@ -131,12 +136,16 @@ def connection_settings(provider: AIProvider) -> dict:
             'model': saved.get('model') or model, 'cabinet': cabinet,
             'requires_key': provider not in {'ollama', 'custom'} or address == LEGACY_API_URL,
             'json_mode': saved.get('json_mode', True),
-            'tls_compatibility': legacy_tls_compatibility() and address == LEGACY_API_URL and provider in EXTERNAL}
+            'tls_compatibility': legacy_tls_compatibility() and address == LEGACY_API_URL and provider in EXTERNAL,
+            'tls_compatibility_available': _legacy_tls_available() and provider in EXTERNAL}
 
 
 def migrate_legacy_profile() -> None:
     if settings.ai_provider != 'mai' and not _has_legacy_credentials():
         return
+    if (_legacy_tls_available() and not settings.mai_tls_verify
+            and _read_settings('mai_tls_compatibility', None) is None):
+        _write_settings('mai_tls_compatibility', True)
     profile = _legacy_profile()
     saved = _read_settings(profile, {})
     if not saved or not saved.get('base_url'):
@@ -168,7 +177,7 @@ def _validated_base(provider: AIProvider, value: str) -> str:
 
 
 def configure_provider(provider: AIProvider, *, model: str | None, base_url: str | None, label: str | None,
-                       json_mode: bool | None, api_key: str | None) -> None:
+                       json_mode: bool | None, api_key: str | None, tls_compatibility: bool | None = None) -> None:
     model_value = model.strip() if model is not None else None
     if model_value and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:/@+-]{0,139}', model_value):
         raise ValueError('Проверьте идентификатор модели.')
@@ -179,6 +188,9 @@ def configure_provider(provider: AIProvider, *, model: str | None, base_url: str
         address = previous['base_url']
     if provider == 'external_legacy' and base_url is not None and base_url != LEGACY_API_URL:
         raise ValueError('Адрес прежнего подключения закреплён за исходным сервером.')
+    if tls_compatibility is not None and (provider not in EXTERNAL or address != LEGACY_API_URL
+                                          or (tls_compatibility and not _legacy_tls_available())):
+        raise ValueError('Режим совместимости доступен только для локального подключения к шлюзу МАИ.')
     updated = {'model': model_value if model_value is not None else previous['model']}
     if provider in EXTERNAL or provider == 'ollama':
         updated['base_url'] = address
@@ -190,6 +202,8 @@ def configure_provider(provider: AIProvider, *, model: str | None, base_url: str
             raise ValueError('Сначала укажите адрес API.')
         save_key(api_key, provider, base_url=address)
     _write_settings(provider, updated)
+    if tls_compatibility is not None:
+        _write_settings('mai_tls_compatibility', tls_compatibility)
 
 
 def provider_label(provider: AIProvider) -> str:
@@ -566,7 +580,7 @@ def plan_image_searches(images: list[dict], intended_use: str) -> dict:
     """The model proposes terms. The server owns search, citations and decisions."""
     provider = active_provider()
     if provider == 'off' or not is_configured(provider):
-        return {'status': 'not_configured', 'queries': {}}
+        return {'status': 'not_configured', 'queries': {}, 'provider': provider}
     try:
         config = connection_settings(provider)
         result = _generation(_credentials(config), config, (
@@ -578,8 +592,10 @@ def plan_image_searches(images: list[dict], intended_use: str) -> dict:
         ), {'intended_use': intended_use, 'images': images}).get('queries')
         if not isinstance(result, list):
             raise ValueError
+    except ProviderError as exc:
+        return {'status': 'unavailable', 'queries': {}, 'error_code': exc.code, 'provider': provider}
     except (OSError, KeyError, TypeError, ValueError):
-        return {'status': 'unavailable', 'queries': {}}
+        return {'status': 'unavailable', 'queries': {}, 'error_code': 'search_plan_invalid', 'provider': provider}
     ids = {image['id'] for image in images}
     queries = {}
     for item in result[:len(ids)]:
@@ -593,7 +609,7 @@ def plan_image_searches(images: list[dict], intended_use: str) -> dict:
                                    and re.fullmatch(r"[\w\s'’().,-]+", value)))[:3]
         if valid and item['id'] not in queries:
             queries[item['id']] = {'source': valid[0], **({'terms': valid} if len(valid) > 1 else {})}
-    return {'status': 'ok', 'queries': queries}
+    return {'status': 'ok', 'queries': queries, 'provider': provider}
 
 
 def _evidence(extraction: dict, sources: dict, legal: dict, image_review: dict | None = None) -> list[dict]:

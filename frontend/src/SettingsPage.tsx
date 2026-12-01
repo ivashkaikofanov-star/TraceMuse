@@ -17,6 +17,9 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
   const [address, setAddress] = useState(provider.base_url)
   const [label, setLabel] = useState(provider.label)
   const [structured, setStructured] = useState(provider.json_mode)
+  const [compatibility, setCompatibility] = useState<boolean>()
+  const canSetCompatibility = external && provider.tls_compatibility_available
+    && address.trim().replace(/\/+$/, '') === 'https://api-ai.mai.ru/v1'
   const [models, setModels] = useState<Model[]>([])
   const [manual, setManual] = useState(false)
   const [advanced, setAdvanced] = useState(false)
@@ -39,9 +42,11 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
       ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
       ...(local || external ? { base_url: address.trim() } : {}),
       ...(external ? { label: label.trim(), json_mode: structured } : {}),
+      ...(canSetCompatibility && compatibility !== undefined ? { tls_compatibility: compatibility } : {}),
     }
     const next = await request<Settings>(`/settings/${id}`, json('PUT', values))
     setApiKey('')
+    setCompatibility(undefined)
     onSave(next)
     return next.providers.find(item => item.provider === id)
   }
@@ -127,8 +132,8 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
         </p>
       </div>
     </div>
-    {provider.tls_compatibility && <Notice error>
-      Для этого шлюза включён локальный режим совместимости. Сертификат не проверяется, ключ и документы могут быть перехвачены.
+    {(compatibility ?? provider.tls_compatibility) && <Notice error>
+      В локальном режиме совместимости сертификат МАИ не проверяется. Ключ и документы могут быть перехвачены.
       Используйте режим только для тестовых материалов.
     </Notice>}
     <form className="key-form" autoComplete="off" onSubmit={submit}>
@@ -168,6 +173,10 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
           </label>}
           {external && <label className="provider-toggle">
             <input type="checkbox" checked={structured} onChange={event => setStructured(event.target.checked)} /> Запрашивать режим JSON
+          </label>}
+          {canSetCompatibility && <label className="provider-toggle">
+            <input type="checkbox" checked={compatibility ?? provider.tls_compatibility}
+              onChange={event => setCompatibility(event.target.checked)} /> Локальный режим совместимости МАИ
           </label>}
           <div className="button-group">
             {provider.cabinet && <a className="text-link" href={provider.cabinet} target="_blank" rel="noreferrer">

@@ -81,6 +81,7 @@ class ProviderSettings(BaseModel):
     base_url: str | None = Field(default=None, max_length=512)
     label: str | None = Field(default=None, max_length=60)
     json_mode: bool | None = None
+    tls_compatibility: StrictBool | None = None
 
 
 class ActiveProvider(BaseModel):
@@ -411,7 +412,9 @@ def search_diagnostics():
 
 
 @app.put('/api/settings/{provider}')
-def set_provider_settings(provider: AIProvider, body: ProviderSettings):
+def set_provider_settings(provider: AIProvider, body: ProviderSettings, request: Request):
+    if body.tls_compatibility is True and (not request.client or request.client.host not in {'127.0.0.1', '::1'}):
+        raise HTTPException(403, 'Режим совместимости можно включить только с этого компьютера.')
     try:
         configure_provider(provider, **body.model_dump())
     except ValueError as exc:
