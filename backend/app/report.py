@@ -139,9 +139,9 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
                 for key, label in (('source_url', 'Источник совпадения'), ('media_url', 'Совпавшее изображение'),
                                    ('candidate_url', 'Карточка материала для проверки'), ('agreement_url', 'Общее соглашение площадки')):
                     if link := card.get(key):
-                        caption = card.get('source_name', label) if key in {'source_url', 'media_url'} else label
+                        link_caption = card.get('source_name', label) if key in {'source_url', 'media_url'} else label
                         section.append(Paragraph(f'<b>{label}:</b> <link href={quoteattr(link)} color="#f18a58">'
-                                                 f'<u>{_text(caption)}</u></link>', body))
+                                                 f'<u>{_text(link_caption)}</u></link>', body))
                 for key, label in (('asset_id', 'Материал'), ('match_label', 'Совпадение'),
                                    ('author_hint', 'Сведения об авторе'), ('copyright_notice', 'Уведомление о правах'),
                                    ('explanation', 'Пояснение'), ('action', 'Действие')):
