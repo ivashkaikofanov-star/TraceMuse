@@ -13,6 +13,7 @@ import struct
 import zipfile
 from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from urllib.parse import urlsplit
 from xml.etree.ElementTree import ParseError, TreeBuilder
@@ -57,33 +58,52 @@ class ExtractionError(ValueError):
 
 
 class OriginalImages:
-    """Keep encoded originals and bounded verification copies for larger audits."""
+    """Spool encoded images for the duration of one audit and read them on demand."""
 
     def __init__(self):
-        self.data: dict[str, bytes] = {}
-        self.copies: dict[str, bytes] = {}
-        self.remaining = 24 * MIB
-        self.copy_remaining = 10 * MIB
+        self._directory: TemporaryDirectory | None = None
+        self._files: dict[str, Path] = {}
+        self.remaining = MAX_ARCHIVE_OUTPUT
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self._files.clear()
+        if self._directory is not None:
+            self._directory.cleanup()
+            self._directory = None
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._files
+
+    def get(self, key: str) -> bytes | None:
+        path = self._files.get(key)
+        return path.read_bytes() if path is not None else None
 
     def add(self, key: str, data: bytes) -> None:
-        if key in self.data or key in self.copies:
-            return
         if len(data) <= self.remaining:
-            self.data[key] = data
-            self.remaining -= len(data)
+            self.add_stream(key, io.BytesIO(data))
+
+    def add_stream(self, key: str, stream: BinaryIO) -> None:
+        if key in self._files or self.remaining <= 0:
             return
-        if self.copy_remaining <= 0:
-            return
+        if self._directory is None:
+            self._directory = TemporaryDirectory(prefix='tracemuse-images-')
+        path = Path(self._directory.name) / f'{len(self._files)}.bin'
+        size = 0
         try:
-            with Image.open(io.BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
-                if image.width * image.height > MAX_PIXELS:
-                    return
-                copy = jpeg_preview(normalized(image), 1440, quality=88)
-        except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
-            return
-        if len(copy) <= self.copy_remaining:
-            self.copies[key] = copy
-            self.copy_remaining -= len(copy)
+            with path.open('xb') as output:
+                while chunk := stream.read(MIB):
+                    size += len(chunk)
+                    if size > self.remaining:
+                        return
+                    output.write(chunk)
+            self._files[key] = path
+            self.remaining -= size
+        finally:
+            if key not in self._files:
+                path.unlink(missing_ok=True)
 
 
 class Result:
@@ -92,6 +112,7 @@ class Result:
         self.text: list[str] = []
         self.text_length = 0
         self.links: dict[str, None] = {}
+        self.link_slides: dict[str, set[int]] = {}
         self.metadata: dict = {}
         self.images: list[dict] = []
         self.warnings: list[str] = []
@@ -103,7 +124,7 @@ class Result:
         if message not in self.warnings and len(self.warnings) < MAX_WARNINGS:
             self.warnings.append(message)
 
-    def add_text(self, value: str) -> None:
+    def add_text(self, value: str, *, slide: int | None = None) -> None:
         value = WHITESPACE.sub(' ', value).strip()
         if not value:
             return
@@ -115,9 +136,9 @@ class Result:
             self.text.append(value)
             self.text_length += len(value) + 1
         for link in LINK_PATTERN.finditer(value[:MAX_TEXT]):
-            self.add_link(link.group().rstrip('.,;:!?)]}'))
+            self.add_link(link.group().rstrip('.,;:!?)]}'), slide=slide)
 
-    def add_link(self, value: str) -> None:
+    def add_link(self, value: str, *, slide: int | None = None) -> None:
         value = value.strip()
         if not value or len(value) > 2048 or any(ord(char) < 32 for char in value):
             return
@@ -129,12 +150,15 @@ class Result:
             return
         if url.scheme in {'http', 'https'} and not url.hostname:
             return
-        if value in self.links:
-            return
-        if len(self.links) >= MAX_LINKS:
+        if value not in self.links and len(self.links) >= (MAX_ARCHIVE_ENTRIES if self.kind == 'PPTX' else MAX_LINKS):
             self.warn('Достигнут предел сохранённых ссылок.')
             return
         self.links[value] = None
+        if slide is not None:
+            self.link_slides.setdefault(value, set()).add(slide)
+
+    def located_links(self) -> list[dict]:
+        return [{'url': url, 'slides': sorted(self.link_slides.get(url, ()))} for url in self.links]
 
     def add_image(self, record: dict) -> None:
         if len(self.images) >= MAX_IMAGES:
@@ -153,6 +177,8 @@ class Result:
         }
         if self.entries is not None:
             result['entries'] = self.entries
+        if self.link_slides:
+            result['link_slides'] = {url: sorted(slides) for url, slides in self.link_slides.items()}
         return result
 
 
@@ -413,7 +439,8 @@ def _read_html(stream: BinaryIO, result: Result) -> None:
 
 
 def _read_svg(stream: BinaryIO, name: str, result: Result) -> None:
-    root = _xml(_bounded_read(stream, MAX_HTML))
+    data = _bounded_read(stream, MAX_HTML)
+    root = _xml(data)
     if root.tag not in {'svg', '{http://www.w3.org/2000/svg}svg'}:
         raise ExtractionError('XML-файл не содержит корневой элемент SVG.')
     record = {'name': name, 'format': 'SVG', 'sha256': _digest(stream, 'sha256'), 'sha1': _digest(stream, 'sha1')}
@@ -426,6 +453,8 @@ def _read_svg(stream: BinaryIO, name: str, result: Result) -> None:
             result.metadata[key] = _short(value)
     if root.get('viewBox'):
         result.metadata['viewBox'] = _short(root.get('viewBox'))
+    if result.original_images is not None:
+        result.original_images.add(record['sha256'], data)
     result.add_image(record)
     image_number = 0
     for element in root.iter():
@@ -650,14 +679,17 @@ def _read_office(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
             except (KeyError, ValueError):
                 pass
         placements = {}
+        slide_relationships = {}
         for number, name in enumerate(parts, start=1):
             try:
                 part = main_part if name == main else archive.xml(name)
                 text_start = len(result.text)
                 for element in part.iter():
                     if _local(element.tag) == 'p':
-                        result.add_text(''.join(node.text or '' for node in element.iter() if _local(node.tag) in {'t', 'instrText'}))
+                        result.add_text(''.join(node.text or '' for node in element.iter() if _local(node.tag) in {'t', 'instrText'}),
+                                        slide=number if result.kind == 'PPTX' else None)
                 if result.kind == 'PPTX':
+                    slide_relationships[f'ppt/slides/_rels/{PurePosixPath(name).name}.rels'] = number
                     context = ' '.join(result.text[text_start:])[:360]
                     for target, placement in _slide_images(archive, name, part, number, context, slide_size):
                         locations = placements.setdefault(target, [])
@@ -670,7 +702,7 @@ def _read_office(stream: BinaryIO, result: Result, budget: ReadBudget) -> None:
                 if name.startswith(f'{prefix}/') and name.endswith('.rels'):
                     for relation in _relationships(archive, name):
                         if relation.get('TargetMode', '').lower() == 'external':
-                            result.add_link(relation.get('Target', ''))
+                            result.add_link(relation.get('Target', ''), slide=slide_relationships.get(name))
                 elif name.startswith(f'{prefix}/media/') and PurePosixPath(name).suffix.lower() in MEDIA_EXTENSIONS:
                     if len(result.images) >= MAX_IMAGES:
                         result.warn('Достигнут предел сохранённых изображений.')
@@ -821,8 +853,7 @@ def _extract(stream: BinaryIO, name: str, kind: str, budget: ReadBudget, preview
             result.metadata.update({key: record[key] for key in ('width', 'height', 'frames')})
             if original_images is not None:
                 stream.seek(0)
-                if original_images.remaining:
-                    original_images.add(record['sha256'], stream.read(original_images.remaining + 1))
+                original_images.add_stream(record['sha256'], stream)
             result.add_image(record)
         elif kind == 'PDF':
             with apply_configuration(**PDF_LIMITS):
@@ -859,8 +890,8 @@ def extract(path: Path, filename: str, *, previews: dict[str, bytes] | None = No
         return serialized
 
 
-def presentation_links(stream: BinaryIO) -> list[str]:
+def presentation_links(stream: BinaryIO, *, located=False) -> list[str] | list[dict]:
     """Read the links in an optional source presentation using the normal archive limits."""
     stream.seek(0)
     result = _extract(stream, 'sources.pptx', 'PPTX', ReadBudget())
-    return list(result.links)
+    return result.located_links() if located else list(result.links)

@@ -1,8 +1,10 @@
 """Verify image matches and material-specific declarations on public websites."""
 
 import re
+from collections import defaultdict
 from html import unescape
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 from hashlib import sha256
 from html.parser import HTMLParser
 from io import BytesIO
@@ -11,18 +13,21 @@ from time import monotonic
 from urllib.parse import parse_qs, unquote, urljoin, urlsplit
 
 from PIL import Image, ImageChops, ImageStat
+from lxml import etree, html
 
 from . import commons
+from .config import settings
 from .evidence import PlainText, _plain
-from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, image_phash, pixel_hash
-from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url
+from .extraction import MAX_PIXELS as MAX_LOCAL_PIXELS, SAFE_IMAGE_DECODERS, _xml, image_phash, pixel_hash
+from .license_evidence import _name, extract_license, page_declarations, unsplash_id, field_url, read_media_metadata
+from .media_metadata import metadata_hints
+from .photo_license import CONFIRMED_MATCHES, merge_material, merge_web_evidence
 from .public_web import FetchError, fetch, public_url
 from .reverse_search import source_key, source_url
+from .stock_sources import PROVIDER_NAMES, STOCK_SOURCES, card_from_clue, card_identity, filename_hint, media_identity
 from .visual_match import Geometry, normalized, same_crop
 
-MAX_LINKS = 18
-MAX_DOWNLOAD = 6_000_000
-MAX_PIXELS = 12_000_000
+LINK_WORKERS = 6
 BACKIEE_TERMS = 'https://backiee.com/terms-and-conditions'
 BACKIEE_HOSTS = {'backiee.com', 'www.backiee.com'}
 STOCK_TERMS = 'https://www.magnific.com/ai/docs/licenses-attribution'
@@ -82,10 +87,17 @@ class ImagePage(HTMLParser):
         if tag == 'a':
             self.anchor = attrs.get('href') or ''
             self.anchor_text = ''
-        if tag == 'img' and len(self.photos) < 12:
-            value = attrs.get('src') or attrs.get('data-src') or ''
-            if value and not value.startswith('data:'):
-                self.photos.append(value)
+        if tag == 'img' and len(self.photos) < 96:
+            values = [attrs.get(field) for field in ('data-src', 'data-original', 'data-lazy-src', 'src')]
+            srcset = attrs.get('srcset') or attrs.get('data-srcset') or ''
+            if srcset and not srcset.lstrip().startswith('data:'):
+                variants = [item.split() for item in srcset.split(',')[:8] if item.strip()]
+                values.extend(item[0] for item in reversed(variants[-3:]))
+            for value in values:
+                if value and not value.lower().startswith('data:') and value not in self.photos:
+                    self.photos.append(value)
+                if len(self.photos) == 96:
+                    break
 
 
     def handle_data(self, data):
@@ -114,7 +126,8 @@ def _sample(image):
 def source_visual(asset, report_previews):
     if '_source_visual' not in asset:
         asset['_source_visual'] = (None, None)
-        original = asset.get('_comparison_bytes')
+        image_reader = asset.get('_read_original')
+        original = image_reader() if image_reader else asset.get('_comparison_bytes')
         for data, geometry in ((original, True), (report_previews.get(asset['sha256']), False)):
             if not data:
                 continue
@@ -132,12 +145,26 @@ def source_visual(asset, report_previews):
 
 def _image(data):
     with Image.open(BytesIO(data), formats=IMAGE_FORMATS) as image:
-        if image.width * image.height > MAX_PIXELS or getattr(image, 'is_animated', False):
-            raise FetchError('картинка превышает лимит или является анимацией')
+        if image.width * image.height > settings.web_image_max_pixels:
+            raise FetchError('картинка превышает допустимый размер')
+        if getattr(image, 'is_animated', False):
+            image.verify()
+            return {'sha256': sha256(data).hexdigest(), 'hash_only': True}
         view = normalized(image)
         return {'sha256': sha256(data).hexdigest(), 'size': view.size,
                 'pixels': pixel_hash(view) if view.width * view.height <= 2_000_000 else None,
                 'phash': int(image_phash(view), 16), 'sample': _sample(view), 'visual': Geometry(view)}
+
+
+def _web_image(response):
+    if response.content_type == 'image/svg+xml':
+        try:
+            if _xml(response.data).tag in {'svg', '{http://www.w3.org/2000/svg}svg'}:
+                return {'sha256': sha256(response.data).hexdigest(), 'hash_only': True}
+        except (SyntaxError, ValueError):
+            pass
+        raise FetchError('сайт вернул неподдерживаемую SVG-разметку')
+    return _image(response.data)
 
 
 def _difference(left, right):
@@ -165,6 +192,8 @@ def _match(asset, candidate, sample, visual=None):
         return None
     if asset['sha256'] == candidate['sha256']:
         return 0, 'bytes', 'Файл совпал с загруженным изображением'
+    if candidate.get('hash_only') or asset.get('frames', 1) > 1:
+        return None
     if candidate['pixels'] and asset.get('pixel_sha256') == candidate['pixels']:
         return 0, 'pixels', 'Декодированные пиксели совпали'
     if not sample or not asset.get('phash') or min(asset['width'], asset['height'], *candidate['size']) < 96:
@@ -190,6 +219,9 @@ def _match(asset, candidate, sample, visual=None):
 
 def _stock_card(url):
     parsed = urlsplit(url)
+    identity = media_identity(url)
+    if identity and (card := card_from_clue(*identity)):
+        return card
     if parsed.hostname not in STOCK_CDNS:
         return None
     name = re.fullmatch(r'/(premium|free)-(photo|vector)/([a-z0-9-]+)_\d+-(\d+)\.[a-z]+',
@@ -199,7 +231,35 @@ def _stock_card(url):
     return None
 
 
-def _page_images(response):
+def _ria_gallery(response):
+    if urlsplit(response.url).hostname not in {'ria.ru', 'www.ria.ru'}:
+        return {}
+    try:
+        document = html.fromstring(response.data.decode('utf-8', errors='replace'))
+    except (ValueError, etree.Error):
+        return {}
+    result = {}
+    for item in document.xpath('//*[contains(concat(" ", normalize-space(@class), " "), " photoview__open ")]')[:64]:
+        ids = set()
+        for url in item.xpath('.//a[@href]/@href'):
+            address = urlsplit(urljoin(response.url, url))
+            if address.hostname in {'riamediabank.ru', 'www.riamediabank.ru'} and address.scheme == 'https':
+                if match := re.fullmatch(r'/images/item/([1-9]\d{3,15})/?', address.path):
+                    ids.add(match[1])
+        if len(ids) != 1:
+            continue
+        credit = _plain(' '.join(item.xpath('.//*[contains(@class,"photoview__copyright")]//text()')), 200)
+        if not credit:
+            credit = next((_plain(value, 200) for value in item.xpath('.//a/text()') if '© РИА Новости' in value), '')
+        author = credit.partition('/')[2].strip()
+        for value in item.xpath('.//img/@src | .//img/@data-src'):
+            if media := public_url(urljoin(response.url, value)):
+                result[media] = {'source_leads': [card_from_clue('ria', next(iter(ids)))], 'author_hint': author,
+                                 'provider_hint': PROVIDER_NAMES['ria']}
+    return result
+
+
+def _page_images(response, gallery):
     page = ImagePage()
     page.feed(response.data.decode('utf-8', errors='replace'))
     by_url, original = page_declarations(response.data, response.url, source_links=page.source_links)
@@ -216,14 +276,28 @@ def _page_images(response):
             variants = [urljoin(response.url, path) for path in dict.fromkeys(paths)
                         if re.search(r'/(?:1000x[0-9]+|1920x[0-9]+|3840x[0-9]+|5120x[0-9]+)/', path)]
             page.images.extend(value for value in variants if value not in page.images)
-    for value in [*page.images, *by_url, *page.photos]:
+    for value in [*page.images, *by_url, *gallery, *page.photos]:
         if url := public_url(urljoin(response.url, value)):
-            if url != response.url and url not in urls:
+            host, path = urlsplit(url).hostname, urlsplit(url).path
+            if (url != response.url and url not in urls and host not in {'mc.yandex.ru', 'www.google-analytics.com'}
+                    and not re.search(r'/(?:tracking-pixel|beacon)(?:[./_-]|$)', path, re.I)):
                 urls.append(url)
-    return page, [(url, by_url.get(url, [])) for url in urls[:4]]
+    if identity := card_identity(response.url):
+        if identity[0] == 'adobe':
+            for url in tuple(urls):
+                if media_identity(url) != identity or not urlsplit(url).path.lower().endswith('.jpg'):
+                    continue
+                # Adobe publishes watermarked previews at several sizes using the same asset token.
+                address = urlsplit(url)
+                path = re.sub(r'/\d{3,4}_F_(?=[1-9]\d{4,15}_)', '/240_F_', address.path, count=1)
+                variant = address._replace(path=path).geturl()
+                if variant not in urls:
+                    urls.append(variant)
+        urls.sort(key=lambda url: identity != media_identity(url))
+    return page, [(url, by_url.get(url, [])) for url in urls]
 
 
-def _describe(response, deadline, read, *, page_hint=None):
+def _describe(response, deadline, read, *, page_hint=None, stats=None):
     if not source_url(response.url):
         raise FetchError('переход на служебную страницу')
     is_image = response.content_type.startswith('image/') or (
@@ -231,11 +305,17 @@ def _describe(response, deadline, read, *, page_hint=None):
         and PurePosixPath(urlsplit(response.url).path).suffix.lower() in IMAGE_SUFFIXES
     )
     if is_image:
-        return [{**_image(response.data), 'url': response.url, 'media': response.url, 'primary_media': True}], [], []
+        return [{**_web_image(response), 'url': response.url, 'media': response.url, 'primary_media': True,
+                 'source_type': 'direct_media', 'image_data': response.data, 'image_on_page': False}], [], []
     if response.content_type and response.content_type not in {'text/html', 'application/xhtml+xml'}:
         raise FetchError('сайт вернул неподдерживаемый тип содержимого')
-    page, entries = _page_images(response)
+    if len(response.data) > 1_500_000:
+        raise FetchError('размер HTML превышает допустимый предел')
+    gallery = _ria_gallery(response)
+    page, entries = _page_images(response, gallery)
     primary_media = {public_url(urljoin(response.url, value)) for value in page.images}
+    if identity := card_identity(response.url):
+        primary_media.update(url for url, _ in entries if media_identity(url) == identity)
     if photo_id := unsplash_id(response.url):
         if page.canonical and unsplash_id(urljoin(response.url, page.canonical)) != photo_id:
             raise FetchError('каноническая карточка Unsplash относится к другому материалу')
@@ -248,23 +328,35 @@ def _describe(response, deadline, read, *, page_hint=None):
                    )]
         primary_media = {url for url, _ in entries}
     candidates, errors = [], []
-    if page_hint:
-        # A search thumbnail may help prioritize an image already present on the
-        # page. It cannot establish a link between a page and an unrelated copy.
-        hints = set(page_hint)
-        entries.sort(key=lambda entry: entry[0] not in hints)
-    for url, declarations in entries:
+    hints = set(page_hint or ())
+    identity = card_identity(response.url)
+    entries.sort(key=lambda entry: (not (identity and media_identity(entry[0]) == identity),
+                                     entry[0] not in hints, entry[0] not in gallery,
+                                     not entry[1], entry[0] not in primary_media))
+    processed = 0
+    for url, declarations in entries[:32]:
+        if monotonic() >= deadline:
+            break
+        processed += 1
         try:
-            media = read(url, deadline, MAX_DOWNLOAD)
-            record = _image(media.data)
+            media = read(url, deadline, settings.web_image_max_bytes)
+            record = _web_image(media)
         except READ_ERRORS as exc:
             prefix = 'Основное изображение: ' if url in primary_media or declarations else ''
             errors.append(prefix + (str(exc) if isinstance(exc, FetchError) else 'не удалось прочитать картинку'))
             continue
+        retained = stats is None or stats['retained_bytes'] + len(media.data) <= 24 * 1024 * 1024
+        if retained and stats is not None:
+            stats['retained_bytes'] += len(media.data)
         candidates.append({**record, 'url': response.url, 'media': media.url, 'title': page.title,
                            'page_author': page.author, 'publisher': page.publisher, 'declarations': declarations,
-                           'page_data': response.data, 'image_on_page': True, 'image_data': media.data,
-                           'primary_media': url in primary_media or bool(declarations)})
+                           'page_data': response.data, 'image_on_page': True, 'image_data': media.data if retained else None,
+                           'primary_media': url in primary_media or bool(declarations),
+                           'gallery_clues': gallery.get(url),
+                           'source_type': 'stock_card' if card_identity(response.url) else 'published_page'})
+    if stats is not None:
+        stats['pending_media'] += len(entries) - processed
+        stats['media_failed'] += len(errors)
     addresses = dict.fromkeys(
         url for value in (page.original, page.canonical, *page.source_links)
         if value and (url := source_url(urljoin(response.url, value))) and source_key(url) != source_key(response.url)
@@ -277,7 +369,9 @@ def _material(candidate, match, deadline, read):
     parsed = urlsplit(candidate['url'])
     title = candidate.get('title') or parsed.hostname
     result = {'title': title, 'url': candidate['url'], 'match': message, 'match_kind': kind,
-              'verification': 'possible' if rank == 2 else 'verified'}
+              'media_url': candidate['media'], 'matched_media': [candidate['media']],
+              'verification': 'possible' if rank == 2 else 'verified',
+              'source_type': candidate.get('source_type', 'published_page')}
     if candidate.get('publisher'):
         result['publisher'] = candidate['publisher']
     if candidate.get('page_author'):
@@ -291,15 +385,37 @@ def _material(candidate, match, deadline, read):
             result.update(terms_url=licence['url'], terms=f'Для этого изображения указана {licence["name"]}.')
         return result, record | {'match': message, 'match_kind': kind}
 
+    metadata = read_media_metadata(candidate.get('image_data'), candidate['media'], deadline, read)
+    gallery = candidate.get('gallery_clues') or {}
+    clues = gallery | {key: value for key, value in metadata_hints(metadata).items() if value}
+    if clues:
+        result['metadata_hints'] = clues
+    leads = [*gallery.get('source_leads', []), *clues.get('source_leads', [])]
+    if identity := media_identity(candidate['media']):
+        provider, asset_id = identity
+        result.update(asset_id=asset_id, provider_hint=PROVIDER_NAMES[provider], official_media=True)
+        if terms := STOCK_SOURCES[provider].terms:
+            result['agreement_url'] = terms
+        if card := card_from_clue(provider, asset_id):
+            leads.append(card)
+    if hint := filename_hint(candidate['media']):
+        leads.append(hint['url'])
+        result.setdefault('provider_hint', PROVIDER_NAMES['lori'])
+        result.setdefault('asset_id', hint['id'])
+    result['source_leads'] = list(dict.fromkeys(leads))
+    for key in ('author_hint', 'provider_hint'):
+        if clues.get(key):
+            result.setdefault(key, clues[key])
     record = {'title': title, 'url': candidate['url'], 'media_url': candidate['media'],
               'author': '', 'match': message, 'match_kind': kind}
     if not candidate.get('image_on_page') or not source_url(candidate['url'], reverse=True):
+        result['license_rejection'] = 'metadata_unbound' if clues else 'card_identity_missing'
         return result, None
     evidence = extract_license(
         candidate['url'], candidate['media'], page_data=candidate.get('page_data', b''),
         declarations=candidate.get('declarations', []), image_on_page=candidate.get('image_on_page', False),
         deadline=deadline, read=read, image_data=candidate.get('image_data'),
-        image_primary=candidate.get('primary_media', False),
+        image_primary=candidate.get('primary_media', False), metadata=metadata,
     )
     if evidence.get('source'):
         result['license_source'] = evidence['source']
@@ -307,15 +423,24 @@ def _material(candidate, match, deadline, read):
         result['terms_url'] = evidence['url']
     if evidence.get('notice'):
         result['terms'] = evidence['notice']
+    for key in ('asset_id', 'provenance', 'evidence_scope', 'rights_holder'):
+        if key in evidence:
+            result[key] = record[key] = evidence[key]
+    if evidence.get('evidence_scope'):
+        record['checked_at'] = datetime.now(UTC).isoformat(timespec='seconds')
     if licence := evidence.get('license'):
-        if author := (evidence.get('author') or (candidate.get('page_author') if candidate.get('primary_media') else '')):
+        card_author = candidate.get('page_author') if evidence.get('provenance') == 'official_catalog' else ''
+        if author := evidence.get('author') or card_author:
             result['author'] = record['author'] = author
         if parsed.hostname in {'www.flickr.com', 'flickr.com'} and candidate.get('primary_media'):
             evidence['source'] = result['license_source'] = 'Flickr'
         result.setdefault('terms', f'Для этого изображения указана {licence["name"]}.')
-        return result, record | {'license': licence, 'license_source': evidence['source']}
+        return result, record | {'license': licence, 'license_source': evidence['source'],
+                                 'source_type': result['source_type']}
     if evidence.get('conflict'):
-        return result, None
+        result['license_conflict'] = True
+        result['license_rejection'] = 'license_conflict'
+        return result, record | {'license': {}, 'license_conflict': True, 'license_source': evidence['source']}
     if parsed.hostname in BACKIEE_HOSTS and re.fullmatch(r'/wallpaper/[^/]+/\d+/?', parsed.path):
         media = urlsplit(candidate['media'])
         if media.hostname not in BACKIEE_HOSTS or not media.path.startswith('/static/wallpapers/'):
@@ -365,6 +490,12 @@ def _material(candidate, match, deadline, read):
     if parsed.hostname in STOCK_CDNS and parsed.path.startswith('/premium-'):
         result.update(terms_url=STOCK_TERMS, terms='Найдена премиум-копия. Условия проверьте в карточке материала.')
 
+    identity = card_identity(candidate['url'])
+    media = media_identity(candidate['media'])
+    result['license_rejection'] = ('media_identity_missing' if identity and not media else
+                                  'identity_mismatch' if identity and identity != media else
+                                  'source_unavailable' if result.get('terms_failed') else
+                                  evidence.get('rejection') or 'no_material_license')
     return result, None
 
 
@@ -385,12 +516,13 @@ def _commons_candidates(target, deadline, read):
     if not urls or not re.fullmatch(r'[0-9a-f]{40}', info.get('sha1') or ''):
         raise FetchError('Commons API не вернул адрес или SHA-1 исходного файла')
     base = {'url': material['url'], 'media': material.get('media_url') or urls[0],
-            'commons_material': material, 'primary_media': True, 'title': material['title'], 'page_author': material['author']}
+            'commons_material': material, 'primary_media': True, 'title': material['title'], 'page_author': material['author'],
+            'source_type': 'commons_file'}
     candidates = [base | {'api_sha1': info['sha1'], 'sha256': 'commons:' + info['sha1']}]
     errors = []
     for url in urls:
         try:
-            reply = read(url, deadline, MAX_DOWNLOAD)
+            reply = read(url, deadline, settings.web_image_max_bytes)
             if urlsplit(reply.url).hostname not in {'thumb.wikimedia.org', 'upload.wikimedia.org'} or (
                 unquote(urlsplit(reply.url).path) != unquote(urlsplit(url).path)
             ):
@@ -415,6 +547,8 @@ def _inspect(target, deadline, read, hints, target_only=False):
     pending = [(target, 0, False)]
     visited = set()
     source_failures = []
+    root_transport = {}
+    media_stats = {'pending_media': 0, 'media_failed': 0, 'retained_bytes': 0}
     while pending and len(visited) < 5 and monotonic() < deadline:
         url, depth, stock = pending.pop(0)
         identity = source_key(url)
@@ -422,16 +556,20 @@ def _inspect(target, deadline, read, hints, target_only=False):
             continue
         visited.add(identity)
         try:
-            response = read(url, deadline, MAX_DOWNLOAD)
+            response = read(url, deadline, settings.web_image_max_bytes)
+            if not depth:
+                root_transport = response.transport
             if stock and identity != source_key(response.url):
                 raise FetchError('каталог перенаправил на материал другого типа или с другим идентификатором')
+            if identity[0] == 'stock_card' and source_key(response.url) != identity:
+                raise FetchError('фотобанк перенаправил на другую карточку материала')
             if identity[:2] == ('flickr.com', 'photo') and source_key(response.url) != identity:
                 raise FetchError('Flickr перенаправил на страницу другого материала')
             if (requested_photo := unsplash_id(url)) and unsplash_id(response.url) != requested_photo:
                 raise FetchError('Unsplash перенаправил на страницу другого материала')
             visited.add(source_key(response.url))
-            found, originals, issues = _describe(response, min(deadline, monotonic() + 15), read,
-                                                  page_hint=hints if depth == 0 else None)
+            found, originals, issues = _describe(response, min(deadline, monotonic() + settings.page_media_seconds), read,
+                                                  page_hint=hints if depth == 0 else None, stats=media_stats)
             candidates.extend(found)
             reasons.extend(issues)
         except READ_ERRORS as exc:
@@ -458,76 +596,174 @@ def _inspect(target, deadline, read, hints, target_only=False):
                 pending.append((canonical, depth + 1, False))
     if not candidates and not reasons:
         reasons.append('на странице не найдено доступное изображение для сверки')
-    incomplete = (any(reason.startswith('Основное изображение:') for reason in reasons)
+    incomplete = (bool(media_stats['pending_media']) or any(reason.startswith('Основное изображение:') for reason in reasons)
                   or not any(candidate.get('primary_media') for candidate in candidates))
     check = {'url': target, 'status': ('incomplete' if incomplete else 'checked') if candidates else 'unavailable',
              'reason': '; '.join(dict.fromkeys(reasons))[:320],
-             'media_checked': sum(bool(candidate.get('primary_media')) for candidate in candidates)}
+             'media_checked': len(candidates)}
+    check.update({key: media_stats[key] for key in ('pending_media', 'media_failed') if media_stats[key]})
     if source_failures:
         check['source_failures'] = source_failures
+    if root_transport:
+        check['transport'] = root_transport
     return candidates, check
 
 
-def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None, target_only=False):
-    """Verify files on arbitrary public hosts while retaining per-link diagnostics."""
+def _link_targets(urls, assets):
+    targets = {}
+    skipped = defaultdict(int)
+    received = 0
+    for row in urls:
+        received += 1
+        value = row.get('url') if isinstance(row, dict) else row
+        target = _target(value)
+        if not target:
+            skipped['unsupported_url'] += 1
+            continue
+        key = source_key(target)
+        if key in targets:
+            skipped['duplicate'] += 1
+            entry = targets[key]
+            if target.startswith('https://') and entry['url'].startswith('http://'):
+                entry['url'] = target
+        else:
+            entry = targets[key] = {'url': target, 'slides': set()}
+        if isinstance(row, dict):
+            entry['slides'].update(row.get('slides', ()))
+    scoped = any(asset.get('slides') for asset in assets)
+    targets = sorted(targets.values(), key=lambda entry: (
+        not (card_identity(entry['url']) or urlsplit(entry['url']).path.startswith('/wiki/File:')),
+        not entry['slides'],
+    ))
+    if not scoped:
+        for entry in targets:
+            entry['slides'].clear()
+    return targets, received, dict(skipped)
+
+
+def _comparison_index(assets):
+    indexes = {field: defaultdict(set) for field in ('sha1', 'pixel_sha256', 'phash', 'slide')}
+    for asset in assets.values():
+        sha = asset['sha256']
+        for field in ('sha1', 'pixel_sha256'):
+            if value := asset.get(field):
+                indexes[field][value].add(sha)
+        if value := asset.get('phash'):
+            phash = int(value, 16)
+            # Up to eight changed bits leave at least one of these bands unchanged.
+            for shift in range(0, 64, 7):
+                indexes['phash'][shift, (phash >> shift) & 127].add(sha)
+        for slide in asset.get('slides', ()):
+            indexes['slide'][slide].add(sha)
+    return indexes
+
+
+def _comparison_targets(candidate, entry, assets, indexes):
+    if len(assets) <= 1:
+        return set(assets)
+    keys = {candidate['sha256']} & assets.keys()
+    if api_sha1 := candidate.get('api_sha1'):
+        return keys | indexes['sha1'][api_sha1]
+    if candidate.get('hash_only'):
+        return keys
+    if pixel_hash := candidate.get('pixels'):
+        keys.update(indexes['pixel_sha256'][pixel_hash])
+    if entry['slides']:
+        for slide in entry['slides']:
+            keys.update(indexes['slide'][slide])
+    if not entry['slides'] and len(assets) <= LINK_WORKERS:
+        keys.update(assets)
+    else:
+        for shift in range(0, 64, 7):
+            keys.update(indexes['phash'][shift, (candidate['phash'] >> shift) & 127])
+    return keys
+
+
+def compare_links(assets, urls, previews, *, image_hints=None, read=None, deadline=None, target_only=False,
+                  on_progress=None):
+    """Check bounded batches, with exact lookups across the audit and visual checks by slide."""
     read = read or fetch
-    unique = {}
-    for url in urls:
-        if target := _target(url):
-            unique.setdefault(source_key(target), target)
-    targets = list(unique.values())[:MAX_LINKS]
-    omitted = len(unique) - len(targets)
-    if not targets:
-        return {'checked': 0, 'eligible': 0, 'matched': 0, 'pages': []}, {}
+    targets, received, skipped = _link_targets(urls, assets)
+    eligible = len(targets)
+    assets = {asset['sha256']: asset for asset in assets}
+    indexes = _comparison_index(assets)
     image_hints = image_hints or {}
-    samples = {asset['sha256']: source_visual(asset, previews) for asset in assets}
-    deadline = min(deadline, monotonic() + 26) if deadline is not None else monotonic() + 35
-    fetch_deadline = min(deadline, monotonic() + 18)
-    by_image, checks = {}, []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(_inspect, target, fetch_deadline, read, image_hints.get(target), target_only)
-                   for target in targets]
-        for future in futures:
-            candidates, check = future.result()
-            checks.append(check)
-            matches = False
-            api_match = False
-            for candidate in candidates:
-                for asset in assets:
-                    sha = asset['sha256']
-                    if result := _match(asset, candidate, *samples[sha]):
-                        matches = True
-                        api_match |= bool(candidate.get('api_sha1'))
-                        by_image.setdefault(sha, []).append((result, candidate, check['url']))
-            if matches and (check['status'] != 'incomplete' or api_match):
-                check['status'] = 'matched'
-    matches = {}
-    policies = {}
-    license_deadline = min(deadline, monotonic() + 10)
-    for sha, entries in by_image.items():
-        links, labels, materials = {}, [], []
-        for match, item, origin in sorted(entries, key=lambda entry: entry[0][0]):
-            key = (source_key(item['url']), item['sha256'], match)
-            if key not in policies:
-                policies[key] = _material(item, match, license_deadline, read)
-            evidence, material = policies[key]
-            evidence = evidence | {'checked_url': origin}
-            current = links.get(item['url'])
-            if not current or (material and not current.get('terms_url')):
-                links[item['url']] = evidence
-            if material:
-                materials.append(material)
-            if item.get('title'):
-                labels.append(item['title'])
-            if item.get('page_author'):
-                labels.append(item['page_author'])
-            for _, declaration in item.get('declarations', []):
-                labels.extend(filter(None, (_name(declaration.get(key)) for key in (
-                    'name', 'creator', 'copyrightHolder', 'creditText', 'identifier',
-                ))))
-            if not item.get('title') and urlsplit(item['url']).hostname in STOCK_CDNS:
-                labels.append(PurePosixPath(unquote(urlsplit(item['url']).path)).stem.split('_', 1)[0].replace('-', ' '))
-        matches[sha] = {'links': list(links.values())[:6], 'labels': labels[:6], 'materials': materials[:6]}
-    return {'checked': sum(check['status'] in {'checked', 'matched'} for check in checks),
-            'eligible': len(targets), 'matched': len(matches), 'pages': checks,
-            **({'omitted': omitted} if omitted else {})}, matches
+    if deadline is None:
+        batches = (eligible + LINK_WORKERS - 1) // LINK_WORKERS
+        deadline = monotonic() + min(settings.linked_search_max_seconds, max(
+            settings.source_check_seconds, batches * settings.source_check_seconds + 10))
+    findings, checks = {}, []
+    policies, samples = {}, {}
+    totals = {'received': received, 'eligible': eligible, 'processed': 0, 'checked': 0,
+              'skipped': sum(skipped.values()), 'skip_reasons': skipped, 'pending': eligible}
+    if on_progress:
+        on_progress(dict(totals))
+    for start in range(0, eligible, LINK_WORKERS):
+        if monotonic() >= deadline:
+            break
+        batch = targets[start:start + LINK_WORKERS]
+        fetch_deadline = min(deadline, monotonic() + settings.source_check_seconds)
+        with ThreadPoolExecutor(max_workers=LINK_WORKERS) as pool:
+            futures = [pool.submit(_inspect, entry['url'], fetch_deadline, read,
+                                   image_hints.get(entry['url']), target_only) for entry in batch]
+            for entry, future in zip(batch, futures):
+                candidates, check = future.result()
+                checks.append(check)
+                if entry['slides']:
+                    check['slides'] = sorted(entry['slides'])
+                matched, possible = set(), set()
+                for candidate in candidates:
+                    for sha in sorted(_comparison_targets(candidate, entry, assets, indexes)):
+                        asset = assets[sha]
+                        match = _match(asset, candidate, None)
+                        if not match and not candidate.get('api_sha1') and not candidate.get('hash_only'):
+                            if sha not in samples:
+                                samples[sha] = source_visual(asset, previews)
+                            match = _match(asset, candidate, *samples[sha])
+                        if not match:
+                            continue
+                        if match[1] in CONFIRMED_MATCHES:
+                            matched.add(asset.get('id') or sha)
+                        else:
+                            possible.add(asset.get('id') or sha)
+                        key = (source_key(candidate['url']), candidate['sha256'], match)
+                        if key not in policies:
+                            policies[key] = _material(candidate, match, deadline, read)
+                        evidence, material = policies[key]
+                        result = findings.setdefault(sha, {'links': {}, 'labels': [], 'materials': {}})
+                        evidence = evidence | {'checked_url': entry['url']}
+                        current = result['links'].get(candidate['url'])
+                        result['links'][candidate['url']] = merge_web_evidence(current, evidence)
+                        if material:
+                            material_key = source_key(material['url'])
+                            result['materials'][material_key] = merge_material(result['materials'].get(material_key), material)
+                        if len(result['labels']) < 6:
+                            labels = [candidate.get('title'), candidate.get('page_author')]
+                            for _, declaration in candidate.get('declarations', []):
+                                labels.extend(_name(declaration.get(key)) for key in (
+                                    'name', 'creator', 'copyrightHolder', 'creditText', 'identifier'))
+                            if not candidate.get('title') and urlsplit(candidate['url']).hostname in STOCK_CDNS:
+                                labels.append(PurePosixPath(unquote(urlsplit(candidate['url']).path)).stem
+                                              .split('_', 1)[0].replace('-', ' '))
+                            result['labels'] = list(dict.fromkeys(result['labels'] + list(filter(None, labels))))[:6]
+                if matched:
+                    check['matched_images'] = sorted(matched)
+                    if check['status'] != 'incomplete':
+                        check['status'] = 'matched'
+                if possible - matched:
+                    check['possible_images'] = sorted(possible - matched)
+                totals['checked'] += check['status'] in {'checked', 'matched'}
+                totals['processed'] += 1
+                totals['pending'] -= 1
+        if on_progress:
+            on_progress(dict(totals))
+    for entry in targets[totals['processed']:]:
+        check = {'url': entry['url'], 'status': 'pending', 'reason': 'Истёк бюджет проверки предоставленных ссылок.'}
+        if entry['slides']:
+            check['slides'] = sorted(entry['slides'])
+        checks.append(check)
+    for item in findings.values():
+        item['links'] = list(item['links'].values())
+        item['materials'] = list(item['materials'].values())
+    return totals | {'matched': len({identifier for check in checks for identifier in check.get('matched_images', ())}),
+                     'pages': checks}, findings

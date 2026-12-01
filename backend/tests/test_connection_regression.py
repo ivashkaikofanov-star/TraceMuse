@@ -8,10 +8,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 
 from app import deepseek
 from app.config import settings
 from app.db import init_db
+from app.main import app
 
 
 def test_legacy_profile_migrates_without_overwriting_external_provider(monkeypatch, tmp_path):
@@ -47,6 +49,50 @@ def test_model_catalog_preserves_ids_and_denies_non_chat(monkeypatch):
     catalog = deepseek.list_models('deepseek')
     assert catalog['models'] == ['DeepSeek-V4-Flash', 'deepseek-v4.1-flash']
     assert catalog['options'][0]['label'] == 'DeepSeek V4 Flash'
+
+
+def test_mai_owner_profile_persists_through_restart_and_drives_model_planning(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, 'database_path', str(tmp_path / 'test.sqlite3'))
+    monkeypatch.setattr(settings, 'ai_provider', 'mai')  # prior .env, without a process override
+    monkeypatch.setattr(settings, 'mai_tls_verify', True)
+    monkeypatch.delenv('AI_PROVIDER', raising=False)
+    key, model = 'fixture-mai-key', 'deepseek-v4.1-flash'
+    calls = []
+
+    def provider(secret, path, data=None, *, provider, config):
+        assert secret == key and provider == 'custom' and config['base_url'] == deepseek.LEGACY_API_URL
+        assert config['tls_compatibility'] and config['model'] == model
+        calls.append(path)
+        if path == '/models':
+            return {'data': [{'id': model, 'mode': 'chat'}, {'id': 'embedding', 'mode': 'embedding'}]}
+        assert data['model'] == model
+        request = json.loads(data['messages'][-1]['content'])
+        content = {'trace_muse': True} if request.get('test') else {
+            'queries': [{'id': 'I1', 'terms': [request['images'][0]['metadata'][0]['author_hint'] + ' forest']}]}
+        return {'choices': [{'message': {'content': json.dumps(content)}}]}
+
+    monkeypatch.setattr(deepseek, '_request', provider)
+    with TestClient(app, base_url='http://127.0.0.1', client=('203.0.113.20', 5000)) as external:
+        assert external.put('/api/settings/custom', json={'base_url': deepseek.LEGACY_API_URL,
+                                                         'tls_compatibility': True}).status_code == 403
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000)) as local:
+        assert not local.get('/api/settings').json()['provider_override']
+        assert local.put('/api/settings/custom', json={'base_url': 'https://elsewhere.example.org/v1',
+                                                       'tls_compatibility': True}).status_code == 422
+        response = local.put('/api/settings/custom', json={'base_url': deepseek.LEGACY_API_URL, 'model': model,
+                                                            'api_key': key, 'tls_compatibility': True})
+        assert response.is_success and key not in response.text
+        assert local.post('/api/settings/custom/models').json()['models'] == [model]
+        assert local.post('/api/settings/custom/test').json()['status'] == 'ok'
+        assert local.put('/api/settings/custom', json={'label': 'МАИ'}).is_success
+    with TestClient(app, base_url='http://127.0.0.1', client=('127.0.0.1', 5000)) as restarted:
+        assert restarted.put('/api/settings/active', json={'provider': 'deepseek'}).json()['active_provider'] == 'deepseek'
+        assert restarted.put('/api/settings/active', json={'provider': 'custom'}).json()['active_provider'] == 'custom'
+        config = restarted.get('/api/settings').json()['ai']
+        assert config['has_key'] and config['tls_compatibility'] and config['model'] == model
+        result = deepseek.plan_image_searches([{'id': 'I1', 'metadata': [{'author_hint': 'Alice'}]}], 'commercial')
+        assert result['provider'] == 'custom' and result['queries']['I1']['source'] == 'Alice forest'
+    assert calls == ['/models', '/chat/completions', '/chat/completions']
 
 
 @pytest.mark.skipif(not shutil.which('openssl'), reason='OpenSSL executable required for an ephemeral TLS server')

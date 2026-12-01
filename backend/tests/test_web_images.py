@@ -11,6 +11,27 @@ from app.public_web import FetchError, PublicResponse
 from app.reverse_search import SearchResult
 
 
+def test_ria_gallery_credits_are_bound_to_their_own_photo():
+    document = b''.join((f'<div class="photoview__open"><img src="/images/{identifier}.jpg">'
+                         f'<a href="https://riamediabank.ru/images/item/{identifier}"></a>'
+                         f'<span class="photoview__copyright">RIA / {author}</span></div>').encode()
+                        for identifier, author in [('1029384', 'Anna'), ('5647382', 'Ivan')])
+    page = PublicResponse('https://ria.ru/gallery.html', 'text/html', document)
+    gallery = web_images._ria_gallery(page)
+    assert gallery['https://ria.ru/images/1029384.jpg']['author_hint'] == 'Anna'
+    assert gallery['https://ria.ru/images/5647382.jpg']['author_hint'] == 'Ivan'
+    assert gallery['https://ria.ru/images/5647382.jpg']['source_leads'] == ['https://riamediabank.ru/media/5647382.html']
+
+
+def test_adobe_checks_the_small_preview_of_the_same_asset_only():
+    first = 'https://as1.ftcdn.net/jpg/01/01/01/01/1000_F_6789123_preview.jpg'
+    next_photo = first.replace('6789123', '6789124')
+    page = PublicResponse('https://stock.adobe.com/images/photo/6789123', 'text/html',
+                          f'<img src="{first}"><img src="{next_photo}">'.encode())
+    _, entries = web_images._page_images(page, {})
+    assert [url for url, _ in entries] == [first, first.replace('1000_F_', '240_F_'), next_photo]
+
+
 def raster(tmp_path):
     picture = Image.new('RGB', (360, 240), '#76cce1')
     draw = ImageDraw.Draw(picture)
@@ -99,7 +120,9 @@ def test_blind_search_distinguishes_search_candidates_and_confirmed_resize(tmp_p
     monkeypatch.setattr(rights, 'search_previews', reverse)
     review = rights.review_images(ex, 'commercial', True, False, previews, report_previews=previews)
     item, = review['items']
-    confirmed, failed = item['web_matches']
+    matches = {link['url']: link for link in item['web_matches']}
+    confirmed, failed = matches[found], matches[unavailable]
+    assert matches[photo]['match_kind'] == 'transformed'
     assert [attempt['provider'] for attempt in item['reverse_attempts']] == ['Яндекс', 'Google Lens']
     assert confirmed['url'] == found and confirmed['match_kind'] == 'transformed'
     assert failed['verification'] == 'unavailable' and '403' in failed['reason']
@@ -160,6 +183,52 @@ def test_crop_remains_a_possible_match(tmp_path, monkeypatch):
     assert item['rights']['action'] == 'unverified'
 
 
+def test_animated_comparison_requires_the_complete_file():
+    first = Image.new('RGB', (160, 120), 'orange')
+    animation = []
+    for color in ('green', 'blue'):
+        buffer = BytesIO()
+        first.save(buffer, 'GIF', save_all=True, append_images=[Image.new('RGB', first.size, color)])
+        animation.append(web_images._image(buffer.getvalue()))
+    asset = {'sha256': animation[0]['sha256'], 'frames': 2}
+    assert web_images._match(asset, animation[0], None)[1] == 'bytes'
+    assert web_images._match(asset, animation[1], None) is None
+
+
+def test_provided_links_cover_later_slides_in_batches_and_mark_pending_per_image(tmp_path, monkeypatch):
+    _, path = raster(tmp_path)
+    original = path.read_bytes()
+    previews = {}
+    first = extract(path, path.name, previews=previews)['images'][0] | {'location': 'Слайд 23'}
+    Image.new('RGB', (200, 150), 'green').save(path)
+    second = extract(path, path.name, previews=previews)['images'][0] | {'location': 'Слайд 2'}
+    extraction = {'format': 'PPTX', 'images': [first, second], 'links': []}
+    urls = [f'https://fixture.example.org/photos/{i}' for i in range(1, 24)]
+    reference = [{'url': url, 'slides': [i]} for i, url in enumerate(urls, 1)]
+    media = 'https://fixture.example.org/photo.jpg'
+    html = (f'<script type="application/ld+json">{{"@type":"ImageObject","contentUrl":"{media}",'
+            '"license":"https://creativecommons.org/publicdomain/zero/1.0/"}</script>').encode()
+    pages = {url: ('text/html', b'<p>Missing media</p>') for url in urls}
+    pages[urls[-1]] = ('text/html', html)
+    pages[media] = ('image/jpeg', original)
+    install_pages(monkeypatch, pages)
+    review = rights.review_images(extraction, 'commercial', True, False, report_previews=previews,
+                                  use_cache=False, reference=('fixture.pptx', reference))
+    assert review['linked_check']['received'] == review['linked_check']['processed'] == 23
+    assert review['linked_check']['pending'] == 0
+    assert review['items'][0]['rights']['category'] == 'cc0'
+    assert urls[-1] not in {page['url'] for page in review['items'][1]['diagnostics']['pages']}
+
+    original_compare = web_images.compare_links
+    monkeypatch.setattr(web_images, 'compare_links', lambda *args, **kwargs:
+                        original_compare(*args, **(kwargs | {'deadline': monotonic() - 1})))
+    review = rights.review_images(extraction, 'commercial', True, False, report_previews=previews,
+                                  use_cache=False, reference=('fixture.pptx', reference[-1:]))
+    assert review['linked_check']['pending'] == 1
+    assert 'linked_source_pending' in review['items'][0]['diagnostics']['blocking_gaps']
+    assert 'linked_source_pending' not in review['items'][1]['diagnostics']['blocking_gaps']
+
+
 def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
     import socket
 
@@ -167,7 +236,7 @@ def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
         ip = '93.184.216.34' if name == 'public.example.org' else '127.0.0.1'
         return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, '', (ip, 443))]
 
-    def connect(parsed, addresses, _deadline, _limit):
+    def connect(parsed, addresses, _deadline, _limit, _transport):
         assert parsed.hostname == 'public.example.org'
         assert addresses == ['93.184.216.34']
         return 'https://redirect.example.org/somewhere'
@@ -176,6 +245,51 @@ def test_public_fetch_revalidates_dns_at_each_redirect(monkeypatch):
     monkeypatch.setattr(public_web, '_fetch_direct', connect)
     with pytest.raises(FetchError, match='публичной сети'):
         public_web.fetch('https://public.example.org/', monotonic() + 5, 500)
+
+
+def test_configured_proxy_reports_route_without_credentials(monkeypatch):
+    from pydantic import SecretStr
+
+    monkeypatch.setattr(public_web.settings, 'web_route', 'http_proxy')
+    monkeypatch.setattr(public_web.settings, 'web_proxy_url', SecretStr('http://alice:private@proxy.example.org:3128'))
+    monkeypatch.setattr(public_web, '_addresses', lambda *_: ['93.184.216.34'])
+    requests = []
+
+    def proxy(url, proxy_url, _deadline, _limit, transport):
+        assert url == 'https://commons.wikimedia.org/wiki/File:Test.jpg'
+        assert proxy_url.endswith('proxy.example.org:3128')
+        requests.append(url)
+        transport.update(http=200, header_seconds=0.1)
+        return 'text/html', b'fixture', ''
+
+    monkeypatch.setattr(public_web, '_fetch_proxy', proxy)
+    response = public_web.fetch('https://commons.wikimedia.org/wiki/File:Test.jpg', monotonic() + 5, 500)
+    assert requests and response.transport['mode'] == 'http_proxy' and response.transport['http'] == 200
+    assert 'private' not in str(response.transport)
+
+
+def test_https_redirect_cannot_downgrade(monkeypatch):
+    monkeypatch.setattr(public_web, '_addresses', lambda *_: ['93.184.216.34'])
+    monkeypatch.setattr(public_web, '_fetch_direct', lambda *_: 'http://example.org/card')
+    with pytest.raises(FetchError, match='незащищённый адрес'):
+        public_web.fetch('https://example.org/card', monotonic() + 5, 500)
+
+
+def test_audit_respects_retry_after_and_does_not_retry_access_denied(monkeypatch):
+    calls = []
+
+    def fetch(url, *_):
+        calls.append(url)
+        if url.endswith('limit'):
+            raise FetchError('HTTP 429', retry_after=60, transport={'http': 429})
+        raise FetchError('HTTP 403', transport={'http': 403})
+
+    monkeypatch.setattr(web_images, 'fetch', fetch)
+    read = rights.AuditWeb()
+    for suffix, expected in [('denied', 'HTTP 403'), ('limit', 'HTTP 429'), ('next', 'HTTP 429')]:
+        with pytest.raises(FetchError, match=expected):
+            read('https://example.org/' + suffix, monotonic() + 5, 1000)
+    assert calls == ['https://example.org/denied', 'https://example.org/limit']
 
 
 @pytest.mark.parametrize('yandex_available', [True, False])
@@ -252,7 +366,7 @@ def test_backiee_www_recoded_primary_photo_reaches_pdf(tmp_path, monkeypatch):
     pdf = PdfReader(BytesIO(render_pdf({'filename': 'sample.jpg', 'result': {'image_review': review}})))
     assert 'разрешение правообладателя' in pdf.pages[0].extract_text().replace('\n', ' ')
     links = [a.get_object()['/A']['/URI'] for a in pdf.pages[0]['/Annots']]
-    assert links == [page]
+    assert links == [page, web_images.BACKIEE_TERMS]
 
 
 def test_gzip_is_decompressed_with_an_output_limit():

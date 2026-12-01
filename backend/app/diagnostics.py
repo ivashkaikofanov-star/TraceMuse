@@ -8,6 +8,7 @@ import re
 import socket
 import ssl
 import subprocess
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha1, sha256
 from importlib.metadata import PackageNotFoundError, version
@@ -22,7 +23,7 @@ from PIL import Image, ImageDraw
 
 from .audits import get_audit, run_audit
 from . import commons
-from .config import BACKEND_DIR
+from .config import BACKEND_DIR, settings
 from .db import database_path, init_db
 from .deepseek import (active_provider, connection_settings, has_key, list_models,
                        migrate_legacy_profile, provider_override, test_connection)
@@ -34,6 +35,7 @@ from .report import render_pdf
 from .reverse_search import _lens_python, search_previews
 from .rights import _commons_hash, _outcome, _state
 from .image_report import image_cards
+from .watermark import ocr_readiness
 
 
 def _exiftool():
@@ -46,6 +48,25 @@ def _exiftool():
     except (OSError, subprocess.SubprocessError):
         pass
     return 'error', 'ExifTool не смог вывести версию.'
+
+
+def _ocr():
+    result = ocr_readiness()
+    message = {'unavailable': 'Tesseract не найден.', 'error': 'Не удалось получить языки Tesseract.',
+               'ready': 'Русский и английский языки доступны.',
+               'language_missing': 'Установите отсутствующие языки: ' + ', '.join(result['missing'])}
+    return ('ok' if result['status'] == 'ready' else result['status'], message[result['status']], result)
+
+
+def search_readiness():
+    optional = {
+        'Pexels': bool(settings.pexels_api_key.get_secret_value()),
+        'Pixabay': bool(settings.pixabay_api_key.get_secret_value()),
+        'Adobe Stock': bool(settings.adobe_stock_api_key.get_secret_value()),
+        'SauceNAO': bool(settings.saucenao_api_key.get_secret_value()),
+    }
+    return {'ocr': ocr_readiness(), 'exiftool': bool(_exiftool_executable()), 'lens': _lens_python().is_file(),
+            'optional_keys': optional, 'searxng': bool(settings.searxng_url), 'web_route': settings.web_route}
 
 
 def _public_page():
@@ -117,7 +138,8 @@ def search_checks() -> list[dict]:
         return attempt['status'], attempt.get('message') or f'Страниц найдено: {len(result.matches)}.', attempt.get('details')
 
     checks = {'Яндекс.Картинки': lambda: reverse('yandex'), 'Google Lens': lambda: reverse('lens'),
-              'Wikimedia Commons': _commons, 'ExifTool': _exiftool, 'Загрузка публичных страниц': _public_page}
+              'Wikimedia Commons': _commons, 'ExifTool': _exiftool, 'Tesseract OCR': _ocr,
+              'Загрузка публичных страниц': _public_page}
     with ThreadPoolExecutor(max_workers=3) as pool:
         futures = {name: pool.submit(check) for name, check in checks.items()}
         results = []
@@ -144,7 +166,8 @@ def _audit_summary(audit):
             'id': item.get('id'), 'locations': item.get('locations'), 'status': item.get('search_status'),
             'rights': (item.get('rights') or {}).get('category'), 'source_host': host(item.get('source_url')),
             'matches': [{'host': host(link.get('url')), 'match': link.get('match_kind'),
-                         'terms_failed': bool(link.get('terms_failed'))} for link in item.get('web_matches', [])],
+                         'terms_failed': bool(link.get('terms_failed')), 'license_conflict': bool(link.get('license_conflict')),
+                         'source_type': link.get('source_type')} for link in item.get('web_matches', [])],
             'reverse': [{key: row.get(key) for key in ('provider', 'status', 'message', 'returned', 'usable', 'details',
                                                        'pages_checked', 'media_checked', 'verified_matches',
                                                        'licence_confirmed', 'indexed_sources')}
@@ -160,9 +183,73 @@ def _audit_summary(audit):
             'text': data.get('text'), 'gaps': data.get('gaps'), 'resolution': data.get('resolution'),
             'metadata': (data.get('metadata') or {}).get('status'),
             'blocking_gaps': data.get('blocking_gaps'), 'catalogs': data.get('catalogs'),
-            'watermark': data.get('watermark'), 'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
+            'watermark': data.get('watermark'), 'ocr': data.get('ocr'),
+            'queue': data.get('queue_counts', {}),
+            'matched_media': sorted({name for value in data.get('matched_media', ()) if (name := host(value))}),
+            'search_counts': {name: data[name] for name in ('raw_candidates', 'filtered_candidates', 'checked_candidates',
+                              'pending_candidates', 'deferred_candidates', 'metadata_source_leads', 'license_rejections')
+                              if name in data},
+            'query_count': len(data.get('queries', [])), 'seconds': data.get('seconds'),
+            'stage_seconds': data.get('stage_seconds', {}),
         })
-    return {'available': True, 'options': result.get('options', {}), 'build': result.get('build'), 'images': items}
+    provider_totals = {}
+    stages = Counter()
+    raw_items = review.get('items', [])
+    for item in raw_items:
+        data = item.get('diagnostics', {})
+        stages.update(data.get('stage_seconds', {}))
+        for attempt in [*item.get('reverse_attempts', []), *data.get('catalogs', [])]:
+            name = attempt.get('provider')
+            if not name:
+                continue
+            totals = provider_totals.setdefault(name, {'attempts': 0, 'candidates': 0, 'verified_matches': 0, 'statuses': {}})
+            totals['attempts'] += bool(attempt.get('searched', True))
+            totals['candidates'] += attempt.get('returned') or attempt.get('candidates') or 0
+            totals['verified_matches'] += attempt.get('verified_matches') or 0
+            status = attempt.get('status') or 'unknown'
+            totals['statuses'][status] = totals['statuses'].get(status, 0) + 1
+    match_kinds = {'bytes', 'pixels', 'transformed'}
+    matches = [{link.get('url') for link in item.get('web_matches', []) if link.get('match_kind') in match_kinds}
+               | ({item['source']['url']} if (item.get('source') or {}).get('match_kind') in match_kinds else set())
+               for item in raw_items]
+    pages = review.get('linked_check', {}).get('pages', [])
+    inspected = [*pages, *(page for item in raw_items for page in item.get('diagnostics', {}).get('pages', []))]
+    failed_routes = {(page.get('url'), transport.get('mode'), transport.get('http') or transport.get('category'))
+                     for page in inspected if page.get('status') in {'unavailable', 'incomplete'}
+                     and (transport := page.get('transport'))}
+    network_errors = Counter(category for _, _, category in failed_routes if category is not None)
+    confirmed = sum(bool(item.get('source')) and (item.get('rights') or {}).get('category') != 'public_domain_mark'
+                    for item in raw_items)
+    offline = not result.get('options', {}).get('online_search')
+    metrics = {
+        'images': len(raw_items),
+        'originals_available': sum(bool((item['image_input'] or {}).get('original_available',
+                                         (item['image_input'] or {}).get('comparison') == 'original')) for item in items),
+        'images_with_ocr_hints': sum(bool(item['watermark']) for item in items),
+        'images_with_metadata': sum(bool(item.get('diagnostics', {}).get('metadata', {}).get('fields')) for item in raw_items),
+        'queries': (sum(item['query_count'] for item in items) + sum(row['attempts'] for row in provider_totals.values())
+                    + sum(item['commons'] not in {None, 'not_started', 'not_run'} for item in items)),
+        'candidates': sum(item['candidates'] for item in items),
+        'pages_checked': len({page['url'] for page in inspected
+                              if page.get('url') and page.get('status') in {'checked', 'matched'}}),
+        'verified_matches': sum(map(len, matches)),
+        'images_matched': sum(bool(found) for found in matches),
+        'conditions_confirmed': confirmed,
+        'official_cards_confirmed': sum((item.get('source') or {}).get('provenance') in {'official_catalog', 'official_catalog_api'}
+                                        for item in raw_items),
+        'unknown': len(raw_items) - confirmed,
+        'conflicts': sum(any(link.get('license_conflict') for link in item.get('web_matches', []))
+                         or (item.get('rights') or {}).get('label') == 'Противоречивые сведения об изображении' for item in raw_items),
+        'technical_errors': sum(item['status'] in {'partial', 'failed'} for item in items) if not offline else 0,
+        'network_errors': {str(key): count for key, count in network_errors.items()},
+        'providers': provider_totals,
+        'stage_seconds': {name: round(value, 3) for name, value in stages.items()},
+        'timings': result.get('timings', {}),
+        'links': {key: value for key, value in review.get('linked_check', {}).items() if key not in {'pages', 'reference'}},
+    }
+    return {'available': True, 'options': result.get('options', {}), 'build': result.get('build'),
+            'model': review.get('model_diagnostics') or {'status': review.get('model_status')},
+            'images': items, 'metrics': metrics}
 
 
 def _version(name):
@@ -193,6 +280,7 @@ def _environment():
             'frontend_built': frontend.is_file(),
             'frontend_index_sha256': sha256(frontend.read_bytes()).hexdigest() if frontend.is_file() else None,
             'database': db_location,
+            'search_readiness': search_readiness(),
             'packages': {name: _version(name) for name in ('fastapi', 'httpx', 'PicImageSearch', 'pillow', 'extruct')}}
 
 
@@ -239,7 +327,7 @@ def main():
         reference = None
         if args.reference:
             with args.reference.open('rb') as file:
-                reference = ('reference.pptx', presentation_links(file))
+                reference = ('reference.pptx', presentation_links(file, located=True))
         with args.presentation.open('rb') as file:
             row = run_audit(file, args.presentation.name, True, args.ai_search, 'commercial',
                             reference=reference, use_cache=False)

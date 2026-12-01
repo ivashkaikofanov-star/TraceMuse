@@ -2,6 +2,47 @@
 
 SHARE_ALIKE = 'Производные работы распространяются на совместимых условиях ShareAlike'
 CONFIRMED_MATCHES = frozenset({'bytes', 'pixels', 'transformed'})
+MATCH_STRENGTH = {'bytes': 4, 'pixels': 3, 'transformed': 2, 'similar': 1}
+
+
+def match_strength(record):
+    return MATCH_STRENGTH.get(record.get('match_kind'), 0)
+
+
+def merge_web_evidence(current, new):
+    """Combine observations of one source while keeping terms bound to their media."""
+    if not current:
+        return new
+    strongest = max((current, new), key=match_strength)
+    weaker = new if strongest is current else current
+    merged = {**weaker, **strongest}
+    for field in ('source_leads', 'matched_media'):
+        values = list(dict.fromkeys([*current.get(field, []), *new.get(field, [])]))
+        if values:
+            merged[field] = values[:12]
+    if current.get('license_conflict') or new.get('license_conflict'):
+        merged['license_conflict'] = True
+    if strongest.get('media_url') != weaker.get('media_url'):
+        for field in ('license_source', 'terms_url', 'terms', 'terms_failed', 'author', 'provenance', 'evidence_scope'):
+            if field not in strongest:
+                merged.pop(field, None)
+    return merged
+
+
+def merge_material(current, new):
+    if not current:
+        return new
+    strongest = max((current, new), key=lambda item: (bool(item.get('license', {}).get('kind')), match_strength(item)))
+    left, right = current.get('license', {}), new.get('license', {})
+    distinct = (left.get('kind') and right.get('kind') and
+                any(left.get(key) != right.get(key) for key in (
+                    'kind', 'url', 'commercial_allowed', 'attribution_required', 'restrictions')))
+    if current.get('license_conflict') or new.get('license_conflict') or distinct:
+        return strongest | {'license_conflict': True}
+    other = new if strongest is current else current
+    if strongest.get('media_url') == other.get('media_url'):
+        return {**other, **strongest, 'author': strongest.get('author') or other.get('author', '')}
+    return strongest
 
 
 def photo_credit(material: dict, modified: bool = False) -> str:
@@ -20,6 +61,9 @@ def _decision(category, label, action, detail, *, warning='', changes=''):
 
 def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool) -> dict:
     exact = [item for item in matches if item['match_kind'] in CONFIRMED_MATCHES]
+    if any(item.get('license_conflict') for item in exact):
+        return _decision('unknown', 'Противоречивые сведения об изображении', 'unverified',
+                         'У найденного изображения указаны противоречивые условия. Уточните их у правообладателя.')
     label = 'Условия не найдены или есть только перепечатка'
     if not exact:
         if branded:
@@ -39,12 +83,24 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
              tuple(item['license'].get('restrictions', []))) for item in exact}) > 1:
         return _decision('unknown', 'Противоречивые сведения об изображении', 'unverified',
                          'В найденных точных копиях указаны разные авторы или условия. Разрешение не установлено.')
+    if kind == 'public_domain_mark':
+        return _decision(kind, licence['name'], 'unverified',
+                         'Каталог пометил файл как общественное достояние. Перед публикацией проверьте основание пометки для вашей юрисдикции.')
     if licence.get('commercial_allowed') is False:
+        if kind == 'editorial_only':
+            return _decision(kind, licence['name'], 'restricted',
+                             'По условиям площадки для материала доступна редакционная лицензия. '
+                             'Для рекламы и другого коммерческого использования требуется отдельное разрешение.')
         if kind == 'backiee_personal':
             return _decision(kind, licence['name'], 'restricted',
                              'Площадка разрешает личное некоммерческое использование. Для коммерческой публикации требуется разрешение правообладателя.')
         return _decision(kind, licence['name'], 'restricted',
                          'Лицензия не разрешает коммерческое использование. Нужно отдельное разрешение правообладателя.')
+    if kind == 'paid_license_required':
+        return _decision(kind, licence['name'], 'conditional',
+                         'Проверьте доступный тип лицензии в карточке и оформите её для нужного использования. '
+                         'Сохраните подтверждение приобретения.',
+                         warning='Для защищённых знаков и изображённых людей могут потребоваться отдельные разрешения.')
     if branded:
         return _decision(kind, licence['name'], 'unverified',
                          'Условия на изображение найдены. Использование распознанного товарного знака требует отдельного основания; подписи для этого недостаточно.')
@@ -64,14 +120,14 @@ def commercial_conditions(matches: list[dict], *, branded: bool, modified: bool)
         return _decision(kind, licence['name'], 'conditional',
                          'Для изменённого изображения одной подписи недостаточно.', changes=changes)
     if licence.get('attribution_required') is True:
+        if kind == 'freepik_attribution':
+            return _decision(kind, licence['name'], 'credit',
+                             'Скачайте материал по бесплатной лицензии Freepik, сохраните её и добавьте готовую подпись.')
         if not source['author']:
             return _decision(kind, licence['name'], 'unverified',
                              'Лицензия требует атрибуции, но подтверждённые данные для готовой подписи не найдены.', changes=changes)
         if kind == 'cc_by' and not modified:
             changes = 'Если отредактируете изображение, укажите изменения в подписи.'
-        if kind == 'freepik_attribution':
-            return _decision(kind, licence['name'], 'credit',
-                             'Скачайте материал по бесплатной лицензии Freepik, сохраните её и добавьте готовую подпись.')
         return _decision(kind, licence['name'], 'credit',
                          'Коммерческое использование разрешено при соблюдении лицензии. Добавьте готовую подпись.',
                          warning='Пропуск обязательной атрибуции нарушает условия лицензии; правообладатель может предъявить требования.',

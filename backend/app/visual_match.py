@@ -11,6 +11,8 @@ from PIL import Image, ImageCms, ImageOps
 def normalized(image):
     """Use the displayed orientation and convert tagged images to sRGB."""
     view = ImageOps.exif_transpose(image)
+    if view.mode == 'P' and 'transparency' in view.info:
+        view = view.convert('RGBA')
     profile = view.info.get('icc_profile')
     if profile and len(profile) <= 1_000_000 and view.mode in {'RGB', 'CMYK', 'L'}:
         try:

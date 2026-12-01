@@ -15,16 +15,21 @@ from lxml import etree, html
 
 from .config import DEFAULT_EXIFTOOL_PATH, settings
 from .evidence import PlainText, _license, _plain
+from .media_metadata import metadata_hints
 from .public_web import FetchError, fetch, public_url
+from .stock_sources import catalog_conditions
 
 FREEPIK_TERMS = 'https://www.freepik.com/legal/terms-of-use'
 UNSPLASH_TERMS = 'https://unsplash.com/license'
 PEXELS_TERMS = 'https://www.pexels.com/license/'
 PIXABAY_TERMS = 'https://pixabay.com/service/license-summary/'
-MAX_IMAGE = 6_000_000
 MAX_HTML = 1_500_000
 SOURCE_NAMES = {'json-ld': 'JSON-LD на сайте', 'microdata': 'Microdata на сайте'}
 READ_ERRORS = (OSError, ValueError, SyntaxError)
+
+
+class MetadataReadError(ValueError):
+    pass
 
 
 def host_matches(host, domain):
@@ -48,7 +53,8 @@ def _name(value):
         return ', '.join(filter(None, (_name(item) for item in value[:3] if isinstance(item, (dict, str)))))[:200]
     if isinstance(value, dict):
         properties = value.get('properties')
-        value = properties.get('name') if isinstance(properties, dict) else value.get('name')
+        value = (properties.get('name') if isinstance(properties, dict)
+                 else value.get('name') or value.get('x-default') or value.get('ru-RU') or value.get('en-US'))
     return _plain(value, 200)
 
 
@@ -113,7 +119,8 @@ def page_declarations(data, page_url, *, source_links=None):
 
 
 def _recognized(url):
-    return _license({'extmetadata': {'LicenseUrl': {'value': url}}})
+    licence = _license({'extmetadata': {'LicenseUrl': {'value': url}}})
+    return licence if licence.get('kind') else {}
 
 
 def _licensed_text(text):
@@ -142,11 +149,13 @@ def _page_result(declarations, page_url):
         notice = _plain(row.get('copyrightNotice'), 300)
         licence = _recognized(url) if url else _licensed_text(address or notice)
         author = _name(row.get('creator') or row.get('author'))
+        holder = _name(row.get('copyrightHolder'))
         if notice or address:
             note = {'source': source, 'notice': notice or _plain(address, 250), 'url': url or ''}
         if licence.get('kind'):
-            findings[licence['kind'], licence.get('url'), author] = {
+            findings[licence['kind'], licence.get('url'), author, holder] = {
                 'source': source, 'license': licence, 'author': author, 'notice': notice, 'url': licence['url'],
+                **({'rights_holder': holder} if holder else {}),
             }
     if len(findings) == 1:
         return next(iter(findings.values()))
@@ -164,9 +173,11 @@ def _exiftool_executable():
     return None
 
 
-def _image_metadata(data, image_url, deadline, executable):
+def _image_metadata(data, image_url, deadline, executable, *, strict=False):
     remaining = deadline - monotonic()
     if remaining <= 0:
+        if strict:
+            raise MetadataReadError('timeout')
         return {}
     suffix = Path(urlsplit(image_url).path).suffix.lower()
     suffix = suffix if suffix in {'.jpg', '.jpeg', '.png', '.gif', '.webp', '.avif'} else '.jpg'
@@ -175,57 +186,106 @@ def _image_metadata(data, image_url, deadline, executable):
             image = Path(directory) / f'image{suffix}'
             image.write_bytes(data)
             response = subprocess.run(
-                [executable, '-json', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
+                [executable, '-json', '-struct', '-XMP-dc:Rights', '-XMP-xmpRights:WebStatement', '-IPTC:CopyrightNotice',
                  '-XMP-dc:Creator', '-EXIF:Artist', '-EXIF:Copyright', '-IPTC:By-line', '-IPTC:Credit', '-IPTC:Source',
-                 '-XMP-dc:Title', '-XMP-dc:Description', '-EXIF:ImageDescription', '-XMP-cc:License', '-XMP-dc:Source', str(image)], capture_output=True, check=True,
+                 '-XMP-dc:Title', '-XMP-dc:Description', '-EXIF:ImageDescription', '-XMP-cc:License', '-XMP-dc:Source',
+                 '-XMP-xmpRights:UsageTerms', '-XMP-plus:Licensor', '-XMP-plus:ImageSupplier',
+                 '-XMP-plus:ImageSupplierImageID', '-XMP-xmp:Identifier', '-XMP-xmpMM:DocumentID',
+                 '-IPTC:ObjectName', '-IPTC:Caption-Abstract', '-IPTC:OriginalTransmissionReference', str(image)],
+                capture_output=True, check=True,
                 timeout=min(3, remaining),
             )
+        if len(response.stdout) > 512_000:
+            raise MetadataReadError('output_limit')
         payload = json.loads(response.stdout)
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise MetadataReadError('timeout' if isinstance(exc, subprocess.TimeoutExpired) else 'read_failed') from exc
         return {}
     if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
+        if strict:
+            raise MetadataReadError('invalid_response')
         return {}
     return {key: value for key, value in payload[0].items() if key != 'SourceFile'}
 
 
 def _rights_page(url, deadline, read):
     page = read(url, deadline, MAX_HTML)
-    direct = _recognized(page.url)
-    if direct.get('kind'):
-        return direct, ''
+    if not _same_publisher(url, page.url):
+        return {}, ''
     parser = PlainText()
     parser.feed(page.data.decode('utf-8', errors='replace'))
     parser.close()
     text = ' '.join(' '.join(parser.parts).split())
-    matches = {}
-    for link in re.findall(r'https?://creativecommons\.org/(?:licenses/[^\s<>"\']+|publicdomain/zero/[^\s<>"\']+)',
-                           page.data.decode('utf-8', errors='replace'), re.I)[:30]:
-        licence = _recognized(link)
-        if licence.get('kind'):
-            matches[licence['kind'], licence.get('url')] = licence
-    if len(matches) == 1:
-        return next(iter(matches.values())), _plain(text, 300)
-    if matches:
-        return {}, _plain(text, 300)
-    for item in re.findall(r'\bCC\s*0(?:\s+1\.0)?\b|\bCC\s+BY(?:-NC)?(?:-SA|-ND)?\s+[1-4]\.\d\b', text, re.I)[:30]:
-        if licence := _licensed_text(item):
-            matches[licence['kind'], licence.get('url')] = licence
-    if len(matches) == 1 and not re.search(r'\b(?:not|never|except)\s+(?:under\s+)?CC\b', text, re.I):
-        return next(iter(matches.values())), _plain(text, 300)
     lower = text.lower()
     if re.search(r'\b(?:no commercial use|commercial use (?:is )?(?:not allowed|not permitted|prohibited))\b', lower):
         return {'kind': 'custom_noncommercial', 'name': 'Только некоммерческое использование',
                 'url': page.url, 'commercial_allowed': False, 'restrictions': []}, _plain(text, 300)
-    if not matches and not re.search(r'\b(?:non-commercial|editorial use only|except|prohibited|not permitted|not allowed)\b', lower):
-        allowed = re.search(r'\b(?:commercial use (?:is )?(?:allowed|permitted)|free for commercial use)\b', lower)
+    if not re.search(r'\b(?:non-commercial|editorial use only|except|prohibited|not permitted|not allowed)\b', lower):
+        declared = _licensed_text(text)
+        if not declared:
+            statements = re.findall(
+                r'\b(?:this (?:image|photo|photograph|work) is (?:licensed|released) under)\s+'
+                r'((?:creative commons\s+)?CC(?:[ -]?0(?:\s+1\.0)?|\s+BY(?:-NC)?(?:-SA|-ND)?\s+[1-4]\.\d))\b',
+                text, re.I,
+            )
+            licences = {licence['url']: licence for item in statements if (licence := _licensed_text(item))}
+            if len(licences) == 1:
+                declared = next(iter(licences.values()))
+            elif licences:
+                return {}, _plain(text, 300)
+        if declared:
+            return declared, _plain(text, 300)
+        allowed = re.search(r'\bthis (?:image|photo|photograph|work) (?:is free for commercial use|may be used commercially)\b', lower)
         no_credit = re.search(r'\b(?:no attribution required|attribution is not required)\b', lower)
         credit = re.search(r'\b(?:attribution (?:is )?required|must provide attribution)\b', lower)
-        if allowed and (no_credit or credit):
+        if allowed and bool(no_credit) != bool(credit):
             return {'kind': 'custom_public', 'name': 'Коммерческое использование разрешено', 'url': page.url,
                     'commercial_allowed': True, 'attribution_required': not bool(no_credit), 'restrictions': [],
                     'derivatives_distribution_allowed': False,
                     'usage_note': 'Условия взяты со страницы прав, указанной в метаданных изображения.'}, _plain(text, 300)
     return {}, _plain(text, 300)
+
+
+def _same_publisher(left, right):
+    a, b = urlsplit(left), urlsplit(right)
+    return bool(a.hostname and b.hostname and a.hostname.removeprefix('www.') == b.hostname.removeprefix('www.')
+                and (a.scheme != 'https' or b.scheme == 'https'))
+
+
+def _metadata_result(metadata, page_url, image_url, *, bound, deadline, read):
+    statement = public_url(field_url(metadata.get('WebStatement')))
+    notice = _name(metadata.get('Rights') or metadata.get('CopyrightNotice') or metadata.get('Copyright'))
+    author = _name(metadata.get('Creator') or metadata.get('By-line') or metadata.get('Artist'))
+    raw = metadata.get('License') or []
+    raw = raw if isinstance(raw, list) else [raw]
+    clues = metadata_hints(metadata)
+    provenance = {key: value for key, value in clues.items() if value}
+    result = {'metadata_hints': provenance} if provenance else {}
+    if not (statement or notice or raw):
+        return result
+    result.update(source='ExifTool · IPTC/XMP', url=statement or '', notice=notice)
+    if not bound or not _same_publisher(page_url, image_url):
+        return result | {'rejection': 'metadata_unbound'}
+    matches = {}
+    for value in raw[:12]:
+        value = field_url(value)
+        if licence := _recognized(value) or _licensed_text(value):
+            matches[licence['url']] = licence
+    if statement and _same_publisher(image_url, statement):
+        try:
+            licence, terms = _rights_page(statement, deadline, read)
+            result['notice'] = notice or terms
+            if licence:
+                matches[licence['url']] = licence
+        except READ_ERRORS:
+            pass
+    if len(matches) > 1:
+        return result | {'conflict': True, 'notice': 'Лицензионные сведения IPTC/XMP противоречат друг другу.'}
+    if matches:
+        licence = next(iter(matches.values()))
+        result.update(license=licence, url=statement or licence['url'], author=author)
+    return result
 
 
 def _commons_section(data, url):
@@ -273,7 +333,8 @@ def _bank_rule(page_url, image_url, *, image_primary, page_data, declarations):
         asset = re.search(r'_(\d+)\.htm/?$', page.path)
         if (asset and page.path.startswith(paths) and media.path.startswith(paths)
                 and re.search(rf'-{asset[1]}\.[a-z]+$', media.path, re.I)):
-            return {'source': 'Правило Freepik', 'author': 'Freepik', 'url': FREEPIK_TERMS,
+            author = next((name for _, row in declarations if (name := _name(row.get('creator') or row.get('author')))), '')
+            return {'source': 'Правило Freepik', 'author': author, 'url': FREEPIK_TERMS,
                     'license': base | {'kind': 'freepik_attribution', 'name': 'Только с атрибуцией · Freepik License',
                                        'attribution_required': True, 'url': FREEPIK_TERMS,
                                        'usage_note': 'Скачайте материал по действующей лицензии Freepik и добавьте подпись, указанную в ней.'}}
@@ -311,8 +372,16 @@ def _bank_rule(page_url, image_url, *, image_primary, page_data, declarations):
     return {}
 
 
+def read_media_metadata(data, url, deadline, read):
+    if not data or not (executable := _exiftool_executable()):
+        return {}
+    if (cache := getattr(read, 'media_metadata', None)) is not None:
+        return cache(data, url, deadline, executable)
+    return _image_metadata(data, url, min(deadline, monotonic() + 3), executable)
+
+
 def extract_license(page_url, image_url, *, page_data=None, declarations=None, image_on_page=None,
-                    deadline=None, read=fetch, image_data=None, image_primary=True):
+                    deadline=None, read=fetch, image_data=None, image_primary=True, metadata=None):
     """Return the best available evidence for this media URL."""
     deadline = monotonic() + 12 if deadline is None else deadline
     page_url, image_url = public_url(page_url), public_url(image_url)
@@ -331,29 +400,38 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
     if image_on_page is None:
         image_on_page = bool(declarations or (page_data and image_url.encode('utf-8') in page_data))
     structured = _page_result(declarations or [], page_url)
-    if structured.get('license') or structured.get('conflict'):
-        return structured
-
-    metadata_note = {}
-    if executable := _exiftool_executable():
+    if metadata is None:
         try:
-            data = image_data if image_data is not None else read(image_url, deadline, MAX_IMAGE).data
-            metadata = _image_metadata(data, image_url, deadline, executable)
-            statement = field_url(metadata.get('WebStatement'))
-            address = public_url(statement)
-            notice = _plain(metadata.get('Rights') or metadata.get('CopyrightNotice'), 300)
-            if address:
-                metadata_note = {'source': 'ExifTool · IPTC/XMP', 'url': address, 'notice': notice}
-                licence, terms = _rights_page(address, deadline, read)
-                metadata_note['notice'] = notice or terms
-            elif notice:
-                metadata_note = {'source': 'ExifTool · IPTC/XMP', 'notice': notice}
+            data = image_data if image_data is not None else (
+                read(image_url, deadline, settings.web_image_max_bytes).data if _exiftool_executable() else None)
+            metadata = read_media_metadata(data, image_url, deadline, read)
         except READ_ERRORS:
-            pass
+            metadata = {}
+    hints = {key: value for key, value in metadata_hints(metadata).items() if value}
+    provenance = {'metadata_hints': hints} if hints else {}
+    if structured.get('conflict'):
+        return structured | provenance
+    if image_on_page and (stock := catalog_conditions(page_url, image_url, page_data, declarations or [])):
+        if structured.get('license'):
+            return {'source': stock['source'], 'conflict': True,
+                    'notice': 'Условия фотобанка и открытая лицензия на карточке различаются.'} | provenance
+        return stock | provenance | {'author': next((name for _, row in declarations or []
+                                        if (name := _name(row.get('creator') or row.get('author')))), stock['author'])}
+
+    metadata_note = _metadata_result(metadata, page_url, image_url, bound=image_on_page and image_primary,
+                                     deadline=deadline, read=read)
+    if metadata_note.get('conflict'):
+        return metadata_note
+    if structured.get('license') and metadata_note.get('license'):
+        if structured['license']['url'] != metadata_note['license']['url']:
+            return {'source': structured['source'], 'conflict': True,
+                    'notice': 'Лицензии на странице и в метаданных изображения различаются.'} | provenance
+    if structured.get('license'):
+        return structured | provenance
 
     if image_on_page and (rule := _bank_rule(page_url, image_url, image_primary=image_primary,
                                            page_data=page_data, declarations=declarations or [])):
-        return rule
+        return rule | provenance
     parsed = urlsplit(page_url)
     filename = unquote(parsed.path).removeprefix('/wiki/File:').replace(' ', '_')
     media = urlsplit(image_url)
@@ -362,5 +440,5 @@ def extract_license(page_url, image_url, *, page_data=None, declarations=None, i
     if (page_data and parsed.hostname == 'commons.wikimedia.org'
             and unquote(parsed.path).startswith('/wiki/File:') and (commons_file or image_primary)):
         if result := _commons_section(page_data, page_url):
-            return result
-    return structured or metadata_note
+            return result | provenance
+    return metadata_note if metadata_note.get('license') else metadata_note | structured

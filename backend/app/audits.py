@@ -2,11 +2,11 @@ import hashlib
 import json
 import shutil
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
-from time import time
+from time import monotonic, time
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
@@ -17,8 +17,8 @@ from .build_info import runtime_build
 from .db import connect, database_path
 from .deepseek import analyze
 from .rights import _assets, review_images
-from .reverse_search import source_url
-from .photo_license import CONFIRMED_MATCHES
+from .reverse_search import source_key, source_url
+from .photo_license import CONFIRMED_MATCHES, merge_web_evidence
 from .web_images import READ_ERRORS, _image, _match
 from .evidence import check_legal, search_sources
 from .extraction import ExtractionError, OriginalImages, SAFE_IMAGE_DECODERS, extract, jpeg_preview
@@ -234,8 +234,10 @@ def assessment(extraction: dict, sources: dict, legal: dict, intended_use: str) 
 
 def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analysis: bool,
               intended_use: str = 'unspecified', reverse_search: bool | None = None, *,
-              reference: tuple[str, list[str]] | None = None,
-              batch_id: str | None = None, batch_position: int | None = None, use_cache: bool = True) -> dict:
+              reference: tuple[str, list[str | dict]] | None = None,
+              batch_id: str | None = None, batch_position: int | None = None, use_cache: bool = True,
+              progress=None) -> dict:
+    started = monotonic()
     filename = display_filename(raw_filename)
     limit = settings.max_upload_mb * 1024 * 1024
     digest = hashlib.sha256()
@@ -255,18 +257,25 @@ def run_audit(stream: BinaryIO, raw_filename: str, online_search: bool, ai_analy
             raise ExtractionError('Файл пуст.')
         sha256 = digest.hexdigest()
         previews = {}
-        original_images = OriginalImages() if online_search else None
-        extracted = extract(pending, filename, previews=previews, original_images=original_images)
         reverse_enabled = online_search and reverse_search is not False
-        image_review = review_images(extracted, intended_use, online_search, ai_analysis,
-                                     previews if reverse_enabled else None,
-                                     report_previews=previews, reference=reference, original_images=original_images,
-                                     use_cache=use_cache)
+        with (OriginalImages() if online_search else nullcontext()) as original_images:
+            extracted = extract(pending, filename, previews=previews, original_images=original_images)
+            extracted_at = monotonic()
+            image_review = review_images(extracted, intended_use, online_search, ai_analysis,
+                                         previews if reverse_enabled else None, report_previews=previews,
+                                         reference=reference, original_images=original_images, use_cache=use_cache,
+                                         progress=progress)
+        reviewed_at = monotonic()
+        if progress:
+            progress.update(phase='report')
         sources = search_sources(extracted, sha256, online_search, image_lookup=False)
         legal = check_legal(extracted)
         ai = analyze(extracted, sources, legal, ai_analysis, image_review=image_review)
         result = {'extraction': extracted, 'sources': sources, 'legal': legal, 'ai': ai, 'image_review': image_review,
                   'build': runtime_build(),
+                  'timings': {'extraction_seconds': round(extracted_at - started, 3),
+                              'image_review_seconds': round(reviewed_at - extracted_at, 3),
+                              'report_seconds': round(monotonic() - reviewed_at, 3)},
                   'assessment': assessment(extracted, sources, legal, intended_use),
                   'options': {'online_search': online_search, 'ai_analysis': ai_analysis, 'intended_use': intended_use}}
         if not use_cache:
@@ -310,15 +319,16 @@ def original(audit_id: int):
         yield snapshot, row['filename']
 
 
+@contextmanager
 def _original_images(audit_id):
-    with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
-        path = Path(directory) / 'original'
-        with original(audit_id) as (stream, filename), path.open('wb') as copy:
-            shutil.copyfileobj(stream, copy, CHUNK_SIZE)
-        previews = {}
-        originals = OriginalImages()
-        extracted = extract(path, filename, previews=previews, original_images=originals)
-    return extracted, previews, originals
+    with OriginalImages() as originals:
+        with tempfile.TemporaryDirectory(dir=upload_directory()) as directory:
+            path = Path(directory) / 'original'
+            with original(audit_id) as (stream, filename), path.open('wb') as copy:
+                shutil.copyfileobj(stream, copy, CHUNK_SIZE)
+            previews = {}
+            extracted = extract(path, filename, previews=previews, original_images=originals)
+        yield extracted, previews, originals
 
 
 def _image_from_audit(audit_id, image_id):
@@ -336,18 +346,19 @@ def _image_from_audit(audit_id, image_id):
 
 def manual_search_image(audit_id, image_id):
     _, _, previous = _image_from_audit(audit_id, image_id)
-    extracted, previews, originals = _original_images(audit_id)
-    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
-    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
-        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
-    digest = asset['sha256']
-    if data := originals.data.get(digest):
+    with _original_images(audit_id) as (extracted, previews, originals):
+        asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+        if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+            raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+        digest = asset['sha256']
+        data = originals.get(digest)
+    if data:
         try:
             with Image.open(BytesIO(data), formats=SAFE_IMAGE_DECODERS) as image:
                 return jpeg_preview(normalized(image), 1440, quality=90)
         except READ_ERRORS:
             pass
-    if data := originals.copies.get(digest) or previews.get(digest):
+    if data := previews.get(digest):
         return data
     raise AuditUnavailable('Изображение недоступно для скачивания.')
 
@@ -364,20 +375,39 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
         if not image_reference:
             raise ExtractionError('Укажите публичную HTTP или HTTPS ссылку на страницу изображения.')
     elif linked := review.get('linked_check'):
-        urls = [page['url'] for page in linked.get('pages', []) if page.get('url')]
+        urls = [{'url': page['url'], 'slides': page.get('slides', [])} for page in linked.get('pages', []) if page.get('url')]
         if urls:
             reference = (linked.get('reference') or 'Ссылки исходной проверки', urls)
 
-    extracted, previews, originals = _original_images(audit_id)
     options = result.get('options') or {}
-    attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
-                             bool(options.get('ai_analysis')), previews, report_previews=previews,
-                             reference=reference, original_images=originals, use_cache=use_cache,
-                             image_id=image_id, image_reference=image_reference)
+    with _original_images(audit_id) as (extracted, previews, originals):
+        attempts = review_images(extracted, options.get('intended_use', 'commercial'), True,
+                                 bool(options.get('ai_analysis')), previews, report_previews=previews,
+                                 reference=reference, original_images=originals, use_cache=use_cache,
+                                 image_id=image_id, image_reference=image_reference)
     if not attempts.get('items'):
         raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
     updated = attempts['items'][0]
-    if not image_reference and previous.get('source_check'):
+    if image_reference and updated.get('source_check', {}).get('status') != 'confirmed':
+        # A failed manual lookup should keep the verified copies and provenance hints already collected.
+        prior = previous.get('diagnostics') or {}
+        metadata = (prior.get('metadata') or {}).get('hints')
+        if metadata:
+            updated['diagnostics']['metadata'] = prior['metadata']
+        if prior.get('ocr'):
+            updated['diagnostics']['ocr'] = prior['ocr']
+        updated['diagnostics']['pages'] = [*prior.get('pages', []), *updated['diagnostics'].get('pages', [])]
+        for field in ('queue', 'queue_counts', 'raw_candidates', 'filtered_candidates', 'checked_candidates',
+                      'pending_candidates', 'deferred_candidates', 'metadata_source_leads'):
+            if field in prior:
+                updated['diagnostics'][field] = prior[field]
+        matches = {source_key(link['url']): link for link in previous.get('web_matches', []) if source_url(link.get('url'))}
+        for link in updated.get('web_matches', []):
+            key = source_key(link['url'])
+            matches[key] = merge_web_evidence(matches.get(key), link)
+        updated['web_matches'] = list(matches.values())
+        updated['reverse_attempts'] = previous.get('reverse_attempts', [])
+    elif not image_reference and previous.get('source_check'):
         updated['source_check'] = previous['source_check']
     if previous.get('source_evidence'):
         updated['source_evidence'] = previous['source_evidence']
@@ -402,7 +432,7 @@ def retry_image(audit_id: int, image_id: str, *, use_cache: bool, reference_url:
             break
         else:
             raise KeyError(image_id)
-        review['checked'] = sum(item.get('search_status') not in {'disabled', 'not_started'} for item in items)
+        review['checked'] = sum(item.get('search_status') == 'completed' for item in items)
         review['status'] = 'complete' if all(item.get('search_status') == 'completed' for item in items) else 'partial'
         conn.execute('UPDATE audits SET result_json = ? WHERE id = ?',
                      (json.dumps(current, ensure_ascii=False, allow_nan=False), audit_id))
@@ -415,11 +445,11 @@ def record_source_evidence(audit_id, image_id, photo, document):
         raise AuditUnavailable('Для этого изображения уже подтверждён источник.')
     if not document.startswith(b'%PDF-'):
         raise ExtractionError('Загрузите документ об условиях использования в формате PDF.')
-    extracted, previews, originals = _original_images(audit_id)
-    asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
-    if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
-        raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
-    local = originals.data.get(asset['sha256']) or previews.get(asset['sha256'])
+    with _original_images(audit_id) as (extracted, previews, originals):
+        asset = next((item for item in _assets(extracted) if item['id'] == image_id), None)
+        if not asset or (previous.get('diagnostics') or {}).get('sha256', asset['sha256']) != asset['sha256']:
+            raise AuditUnavailable('Изображение отсутствует в сохранённом исходном файле.')
+        local = originals.get(asset['sha256']) or previews.get(asset['sha256'])
     if not local:
         raise AuditUnavailable('Изображение недоступно для сверки.')
     try:

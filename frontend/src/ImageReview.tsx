@@ -8,6 +8,7 @@ type Check = (imageId: string, input?: string | FormData) => Promise<void>
 const sourceMessages = {
   confirmed: 'Источник подтверждён.',
   mismatch: 'Изображение на указанной странице отличается.',
+  possible: 'На странице найдено похожее изображение. Точное совпадение пока не подтверждено.',
   licence_unknown: 'Изображение совпало. Условия лицензии не найдены.',
   unavailable: 'Не удалось проверить страницу или её основное изображение.',
 }
@@ -19,6 +20,7 @@ function ImageResult({ card, check, canRetry, auditId }: {
   const [busy, setBusy] = useState<'source' | 'retry' | 'evidence' | null>(null)
   const [reference, setReference] = useState(card.source_check?.url ?? '')
   const [failure, setFailure] = useState('')
+  const licensed = ['keep', 'credit', 'restricted'].includes(card.status)
 
   async function verify(input?: string | FormData) {
     if (!card.id || !check || busy) return
@@ -51,12 +53,16 @@ function ImageResult({ card, check, canRetry, auditId }: {
     </p>}
     {card.source_evidence && <p role="status">Фото совпало. Сведения о документе добавлены в диагностику. Условия требуют независимой проверки.</p>}
     {card.status === 'failed' ? <p>Поиск не удалось осуществить.</p>
-      : card.status === 'not_found' ? <p><strong>Источник лицензии:</strong> Не найден.</p>
-      : <>
+      : card.status === 'not_found' ? <p><strong>Совпадение не найдено.</strong></p>
+      : licensed ? <>
         <p><strong>Источник лицензии:</strong> <a className="text-link" href={card.source_url} target="_blank" rel="noreferrer">
           {card.source_name}<ExternalLink size={14} aria-hidden="true" />
         </a></p>
         <p><strong>Тип лицензии:</strong> {card.license}</p>
+        {card.license_url && <p><a className="text-link" href={card.license_url} target="_blank" rel="noreferrer">
+          Условия использования<ExternalLink size={14} aria-hidden="true" />
+        </a></p>}
+        {card.author && <p><strong>Автор:</strong> {card.author}</p>}
         <p><strong>Пояснение:</strong> {card.explanation}</p>
         <p><strong>Действие:</strong> {card.action}</p>
         {card.credit && <div className="license-credit">
@@ -65,8 +71,20 @@ function ImageResult({ card, check, canRetry, auditId }: {
             <Copy size={15} />{copied ? 'Подпись скопирована' : 'Скопировать подпись'}
           </button>
         </div>}
+      </> : <>
+        <p className="license-finding"><strong>{card.headline}</strong></p>
+        {card.source_url && <p>Источник совпадения · <a className="text-link" href={card.source_url} target="_blank" rel="noreferrer">{card.source_name}</a></p>}
+        {card.media_url && <p>Источник совпадения · <a className="text-link" href={card.media_url} target="_blank" rel="noreferrer">{card.source_name ?? 'Совпавшее изображение'}</a></p>}
+        {card.candidate_url && <p><a className="text-link" href={card.candidate_url} target="_blank" rel="noreferrer">Карточка материала для проверки</a></p>}
+        {card.agreement_url && <p><a className="text-link" href={card.agreement_url} target="_blank" rel="noreferrer">Общее соглашение площадки</a></p>}
+        {card.asset_id && <p><strong>Материал:</strong> {card.asset_id}</p>}
+        {card.match_label && <p><strong>Совпадение:</strong> {card.match_label}</p>}
+        {card.author_hint && <p><strong>Сведения об авторе:</strong> {card.author_hint} {card.author_origin && `(${card.author_origin})`}</p>}
+        {card.copyright_notice && <p><strong>Уведомление о правах:</strong> {card.copyright_notice}</p>}
+        {card.explanation && <p>{card.explanation}</p>}
+        {card.action && <p><strong>Действие:</strong> {card.action}</p>}
       </>}
-    {check && card.id && (card.status === 'failed' || card.status === 'not_found') &&
+    {check && card.id && !licensed &&
       <div className="source-actions">
         {canRetry && <button className="button button-secondary button-compact" type="button" disabled={busy !== null}
           onClick={() => { void verify() }}>

@@ -2,8 +2,11 @@ import hashlib
 import json
 import sqlite3
 from io import BytesIO
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from urllib.parse import urlencode
 from zipfile import ZipFile
+from uuid import uuid4
 
 import pytest
 import httpx
@@ -37,6 +40,44 @@ def client():
 
 def upload(session, content=HTML, filename='Курсовая.html'):
     return session.post('/api/audits', files=[('files', (filename, content, 'text/html'))])
+
+
+@pytest.mark.parametrize(('card_url', 'media_url', 'terms', 'expected'), [
+    ('https://www.istockphoto.com/vector/fixture-gm1234567-123456',
+     'https://media.istockphoto.com/id/1234567/vector/fixture.jpg',
+     'https://www.istockphoto.com/legal/license-agreement', 'paid_license_required'),
+    ('https://riamediabank.ru/media/1234567.html',
+     'https://img.riamediabank.ru/images/vol1%2Fmedia%2Foriginal%2F0000%2F0123%2F45%2F000001234567_preview.jpg',
+     'https://riamediabank.ru/docs/about/license.html', 'paid_license_required'),
+    ('https://www.gettyimages.com/detail/news-photo/fixture/1234567',
+     'https://media.gettyimages.com/id/1234567/photo/fixture.jpg',
+     'https://www.gettyimages.com/eula', 'editorial_only'),
+])
+def test_stock_license_survives_persistence_and_report(isolated_data, monkeypatch, card_url, media_url, terms, expected):
+    image = BytesIO()
+    Image.new('RGB', (180, 120), 'orange').save(image, 'JPEG')
+    body = (f'<meta property="og:image" content="{media_url}"><meta name="author" content="Fixture Artist">').encode()
+    pages = {card_url: PublicResponse(card_url, 'text/html', body),
+             media_url: PublicResponse(media_url, 'image/jpeg', image.getvalue())}
+    monkeypatch.setattr(web_images, 'fetch', lambda url, *_: pages[url])
+
+    with client() as session:
+        audit_id = upload(session, image.getvalue(), 'photo.jpg').json()['items'][0]['id']
+        url = f'/api/audits/{audit_id}'
+        response = session.post(url + '/images/I1/retry', json={'reference_url': card_url, 'use_cache': False})
+        assert response.is_success, response.text
+        detail = session.get(url + '/report.json').json()['result']['image_review']['items'][0]
+        assert detail['rights']['category'] == expected
+        assert detail['source']['asset_id'] == '1234567'
+        assert detail['source']['match_kind'] == 'bytes'
+        assert detail['source']['author'] == 'Fixture Artist'
+        assert 'commercial_allowed' not in detail['source']['license'] or not detail['source']['license']['commercial_allowed']
+        public = session.get(url).json()['result']['image_review']['cards'][0]
+        assert public['source_url'] == card_url and public['license_url'] == terms
+        pdf = PdfReader(BytesIO(session.get(url + '/report.pdf').content))
+        assert 'Fixture Artist' in pdf.pages[0].extract_text()
+        links = [annot.get_object().get('/A', {}).get('/URI') for annot in pdf.pages[0].get('/Annots', [])]
+        assert {card_url, terms}.issubset(links)
 
 
 def test_upload_report_reopen_rerun_and_delete(isolated_data):
@@ -106,6 +147,39 @@ def test_input_errors_and_local_origin_guard(isolated_data):
         assert session.get('/api/audits').json() == {'items': []}
 
 
+def test_progress_reports_actual_active_stage_and_survives_new_request(isolated_data, monkeypatch):
+    active, release = Event(), Event()
+    photo = BytesIO()
+    Image.new('RGB', (150, 120), 'blue').save(photo, 'JPEG')
+
+    def query(*_args):
+        active.set()
+        assert release.wait(12)
+        return {}
+
+    monkeypatch.setattr(rights, '_query', query)
+    monkeypatch.setattr('app.audits.search_sources', lambda *_, **__: {'status': 'complete', 'items': []})
+    identity = str(uuid4())
+    with client() as session, ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(session.post, '/api/audits', files={'files': ('fixture.jpg', photo.getvalue())},
+                                 data={'online_search': 'true', 'reverse_search': 'false'},
+                                 headers={'X-TraceMuse-Progress': identity})
+        try:
+            assert active.wait(7)
+            poll = session.get('/api/audit-progress/' + identity)
+            assert poll.status_code == 200 and poll.headers['cache-control'] == 'no-store'
+            snapshot = poll.json()
+            assert snapshot['active'] == ['commons'] and snapshot['detected'] == 1 and snapshot['completed'] == 0
+        finally:
+            release.set()
+        posted = result.result(timeout=12)
+        assert posted.status_code == 201
+        recovered = session.get('/api/audit-progress/' + identity).json()
+        assert recovered['status'] == 'done' and recovered['result'] == posted.json()
+        assert recovered['completed'] == 0 and recovered['incomplete'] == recovered['unconfirmed'] == 1
+        assert recovered['active'] == []
+
+
 def test_source_presentation_verifies_link_without_granting_permission(isolated_data, monkeypatch):
     primary = BytesIO()
     Image.new('RGB', (200, 150), 'blue').save(primary, format='JPEG')
@@ -134,8 +208,12 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         audit_id = response.json()['items'][0]['id']
         audit_url = f'/api/audits/{audit_id}'
         review = session.get(audit_url + '/report.json').json()['result']['image_review']
+        assert review['linked_check'].pop('seconds') >= 0
         assert review['linked_check'] == {'reference': 'sources.pptx', 'checked': 1, 'eligible': 1, 'matched': 1,
-                                          'pages': [{'url': media, 'status': 'matched', 'reason': '', 'media_checked': 1}]}
+                                          'received': 2, 'processed': 1, 'pending': 0, 'skipped': 1,
+                                          'skip_reasons': {'unsupported_url': 1},
+                                          'pages': [{'url': media, 'status': 'matched', 'reason': '', 'media_checked': 1,
+                                                     'matched_images': ['I1']}]}
         assert not review['items'][0]['reverse_attempts']
         item, = review['items']
         assert item['web_matches'][0]['url'] == media
@@ -143,8 +221,46 @@ def test_source_presentation_verifies_link_without_granting_permission(isolated_
         assert len(list(upload_directory().glob('*.bin'))) == 1
         pdf = PdfReader(BytesIO(session.get(audit_url + '/report.pdf').content))
         text = ''.join(page.extract_text() for page in pdf.pages)
-        assert 'Источник лицензии: Не найден.' in text
+        assert 'Изображение найдено. Условия не подтверждены.' in text
         assert 'reference' not in text
+
+
+def test_pdf_distinguishes_new_partial_states_and_older_audits():
+    from app.image_report import image_cards
+    from app.report import render_pdf
+
+    source = 'https://lori.ru/1608469'
+    copy = 'https://publisher.example.org/exact.jpg'
+    items = [
+        {'id': 'I1', 'web_matches': [{'url': copy, 'match_kind': 'bytes', 'source_type': 'direct_media',
+                                     'source_leads': [source], 'author_hint': 'Пример автора'}]},
+        {'id': 'I2', 'diagnostics': {'metadata': {'hints': {'source_leads': [source], 'asset_id_hint': '1608469'}}}},
+        {'id': 'I3', 'search_status': 'partial'}, {'id': 'I4'},
+    ]
+    review = {'items': items}
+    cards = image_cards(review)
+    assert [card['status'] for card in cards] == ['matched_unknown', 'metadata_hint', 'partial', 'not_found']
+    assert all('author' not in card and 'license' not in card for card in cards)
+    pdf = PdfReader(BytesIO(render_pdf({'filename': 'Test.pptx', 'result': {'image_review': review}})))
+    text = ' '.join(page.extract_text() for page in pdf.pages)
+    for label in ('Изображение найдено. Условия не подтверждены.', 'Найдены сведения для проверки.',
+                  'Поиск выполнен частично.', 'Источник лицензии: Не найден.'):
+        assert label in text
+    urls = {annotation.get_object().get('/A', {}).get('/URI')
+            for page in pdf.pages for annotation in page.get('/Annots', [])}
+    assert {source, copy} <= urls
+
+
+def test_card_prefers_a_repeated_ocr_identifier_to_a_conflicting_filename():
+    from app.image_report import image_cards
+
+    review = {'items': [{'search_status': 'partial', 'diagnostics': {
+        'queue': [{'url': 'https://lori.ru/1234567', 'origins': ['indexed_filename']}],
+        'ocr': {'extended': {'hints': [{'kind': 'asset_id', 'id': '7654321', 'provider': 'Лори', 'support': 2}]}},
+    }}]}
+    card, = image_cards(review)
+    assert card['status'] == 'metadata_hint' and card['asset_id'] == '7654321'
+    assert 'license' not in card
 
 
 def test_online_upload_runs_reverse_search_by_default(isolated_data, monkeypatch):
@@ -325,7 +441,9 @@ def test_retry_a_single_image_keeps_other_proofs_and_updates_existing_pdf(isolat
         assert verified in updated
         assert any(card.get('source_url', '').endswith('File:Second.jpg') for card in updated)
         pdf = PdfReader(BytesIO(session.get(path + '/report.pdf').content))
-        assert sum(len(page.get('/Annots', [])) for page in pdf.pages) == 2
+        links = [annot.get_object().get('/A', {}).get('/URI') for page in pdf.pages for annot in page.get('/Annots', [])]
+        assert {url.rsplit('/', 1)[-1] for url in links if '/wiki/File:' in url} == {'File:First.jpg', 'File:Second.jpg'}
+        assert sum('creativecommons.org' in url for url in links) == 2
 
 
 def test_source_check_uses_only_the_provided_page_and_refreshes_pdf(isolated_data, monkeypatch):

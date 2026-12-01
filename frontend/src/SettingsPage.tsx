@@ -17,6 +17,9 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
   const [address, setAddress] = useState(provider.base_url)
   const [label, setLabel] = useState(provider.label)
   const [structured, setStructured] = useState(provider.json_mode)
+  const [compatibility, setCompatibility] = useState<boolean>()
+  const canSetCompatibility = external && provider.tls_compatibility_available
+    && address.trim().replace(/\/+$/, '') === 'https://api-ai.mai.ru/v1'
   const [models, setModels] = useState<Model[]>([])
   const [manual, setManual] = useState(false)
   const [advanced, setAdvanced] = useState(false)
@@ -39,9 +42,11 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
       ...(apiKey.trim() ? { api_key: apiKey.trim() } : {}),
       ...(local || external ? { base_url: address.trim() } : {}),
       ...(external ? { label: label.trim(), json_mode: structured } : {}),
+      ...(canSetCompatibility && compatibility !== undefined ? { tls_compatibility: compatibility } : {}),
     }
     const next = await request<Settings>(`/settings/${id}`, json('PUT', values))
     setApiKey('')
+    setCompatibility(undefined)
     onSave(next)
     return next.providers.find(item => item.provider === id)
   }
@@ -127,8 +132,8 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
         </p>
       </div>
     </div>
-    {provider.tls_compatibility && <Notice error>
-      Для этого шлюза включён локальный режим совместимости. Сертификат не проверяется, ключ и документы могут быть перехвачены.
+    {(compatibility ?? provider.tls_compatibility) && <Notice error>
+      В локальном режиме совместимости сертификат МАИ не проверяется. Ключ и документы могут быть перехвачены.
       Используйте режим только для тестовых материалов.
     </Notice>}
     <form className="key-form" autoComplete="off" onSubmit={submit}>
@@ -169,6 +174,10 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
           {external && <label className="provider-toggle">
             <input type="checkbox" checked={structured} onChange={event => setStructured(event.target.checked)} /> Запрашивать режим JSON
           </label>}
+          {canSetCompatibility && <label className="provider-toggle">
+            <input type="checkbox" checked={compatibility ?? provider.tls_compatibility}
+              onChange={event => setCompatibility(event.target.checked)} /> Локальный режим совместимости МАИ
+          </label>}
           <div className="button-group">
             {provider.cabinet && <a className="text-link" href={provider.cabinet} target="_blank" rel="noreferrer">
               {local ? 'Сайт Ollama' : 'Кабинет API'}<ArrowUpRight size={16} />
@@ -183,7 +192,7 @@ function ProviderCard({ provider, onSave }: { provider: AiProvider, onSave: (set
   </section>
 }
 
-function SearchDiagnostics() {
+function SearchDiagnostics({ readiness }: { readiness: Settings['search'] }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [checks, setChecks] = useState<{ name: string, status: string, message: string }[]>([])
@@ -201,6 +210,13 @@ function SearchDiagnostics() {
   }
   return <details className="panel form-panel provider-advanced">
     <summary>Диагностика поиска</summary>
+    {readiness && <ul className="bullet-list">
+      <li>OCR · {readiness.ocr.status === 'ready' ? 'русский и английский доступны'
+        : readiness.ocr.status === 'language_missing' ? `нужны языки ${readiness.ocr.missing.join(', ')}` : 'требуется проверка Tesseract'}</li>
+      <li>ExifTool · {readiness.exiftool ? 'доступен' : 'не найден'}</li>
+      <li>Google Lens · {readiness.lens ? 'окружение найдено' : 'окружение отсутствует'}</li>
+      {Object.entries(readiness.optional_keys).map(([name, configured]) => <li key={name}>{name} · {configured ? 'есть ключ' : 'ключ не задан'}</li>)}
+    </ul>}
     <p className="muted">Для проверки Яндекса и Lens отправляется тестовое изображение.</p>
     <button className="button button-secondary" type="button" disabled={busy} onClick={() => void run()}>
       {busy ? 'Проверяем компоненты…' : 'Проверить доступность компонентов'}
@@ -250,7 +266,7 @@ export function SettingsPage() {
         {settings.provider_override && <small className="muted">Подключение задано при запуске через AI_PROVIDER.</small>}
       </section>
       {settings.ai && <ProviderCard key={settings.ai.provider} provider={settings.ai} onSave={setSettings} />}
-      <SearchDiagnostics />
+      <SearchDiagnostics readiness={settings.search} />
       {settings.legal_registries.length > 0 && <details className="panel form-panel provider-advanced">
         <summary><ShieldCheck size={17} /> Официальные реестры</summary>
         <ul className="registry-directory">

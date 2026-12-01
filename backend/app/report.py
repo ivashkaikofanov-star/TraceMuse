@@ -130,8 +130,25 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
             if card['status'] == 'failed':
                 section.append(Paragraph('Поиск не удалось осуществить.', body))
             elif card['status'] == 'not_found':
-                section.append(Paragraph('<b>Источник лицензии:</b> Не найден.', body))
-            else:
+                section.append(Paragraph('<b>Совпадение не найдено.</b>', body))
+                section.append(Paragraph('<b>Источник лицензии:</b> Не найден.', quiet))
+                if (card.get('source_check') or {}).get('status') == 'possible':
+                    section.append(Paragraph('На указанной странице найдено похожее изображение. Нужна сверка.', body))
+            elif card['status'] in {'matched_unknown', 'metadata_hint', 'partial'}:
+                section.append(Paragraph(f'<font color="#f18a58"><b>{_text(card["headline"])}</b></font>', body))
+                for key, label in (('source_url', 'Источник совпадения'), ('media_url', 'Совпавшее изображение'),
+                                   ('candidate_url', 'Карточка материала для проверки'), ('agreement_url', 'Общее соглашение площадки')):
+                    if link := card.get(key):
+                        link_caption = card.get('source_name', label) if key in {'source_url', 'media_url'} else label
+                        section.append(Paragraph(f'<b>{label}:</b> <link href={quoteattr(link)} color="#f18a58">'
+                                                 f'<u>{_text(link_caption)}</u></link>', body))
+                for key, label in (('asset_id', 'Материал'), ('match_label', 'Совпадение'),
+                                   ('author_hint', 'Сведения об авторе'), ('copyright_notice', 'Уведомление о правах'),
+                                   ('explanation', 'Пояснение'), ('action', 'Действие')):
+                    if value := card.get(key):
+                        origin = f' ({_text(card["author_origin"])})' if key == 'author_hint' and card.get('author_origin') else ''
+                        section.append(Paragraph(f'<b>{label}:</b> {_text(value)}{origin}', body))
+            elif card['status'] in {'keep', 'credit', 'restricted'}:
                 url = quoteattr(card['source_url'])
                 label = _text(card['source_name'])
                 section.extend([
@@ -140,6 +157,10 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
                     Paragraph(f'<b>Пояснение:</b> {_text(card["explanation"])}', body),
                     Paragraph(f'<b>Действие:</b> {_text(card["action"])}', body),
                 ])
+                if terms := card.get('license_url'):
+                    section.append(Paragraph(f'<link href={quoteattr(terms)} color="#f18a58"><u>Условия использования</u></link>', body))
+                if author := card.get('author'):
+                    section.append(Paragraph(f'<b>Автор:</b> {_text(author)}', body))
                 if credit := card.get('credit'):
                     section.append(Paragraph(_text(credit), quiet))
             section.append(Spacer(1, 14))
