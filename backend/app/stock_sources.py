@@ -39,7 +39,7 @@ STOCK_SOURCES = {
     ),
     'adobe': StockSource(
         'Adobe Stock', frozenset({'stock.adobe.com'}),
-        re.compile(r'/(?:[a-z]{2}/)?images/(?:[^/]+/)?([1-9]\d{4,15})/?'),
+        re.compile(r'/(?:[a-z]{2}/)?(?:images/(?:[^/]+/)?|stock-photo/id/)?([1-9]\d{4,15})/?'),
         frozenset({'as1.ftcdn.net', 'as2.ftcdn.net', 't3.ftcdn.net'}),
         re.compile(r'/(?:[^/]+/)*(?:\d+_F_|AdobeStock_)([1-9]\d{4,15})(?:_[^/]+)?\.[a-z]+', re.I),
         'https://stock.adobe.com/license-terms',
@@ -143,6 +143,9 @@ def card_from_clue(provider, asset_id):
         return f'https://lori.ru/{asset_id}'
     if key == 'shutterstock':
         return f'https://www.shutterstock.com/image-photo/{asset_id}'
+    if key == 'adobe':
+        # Stock redirects the short URL to the canonical title and ID.
+        return f'https://stock.adobe.com/{asset_id}'
     return None
 
 
@@ -227,6 +230,14 @@ def catalog_conditions(page_url, image_url, page_data, declarations):
             return {}
         lori_editorial, author, licence_types = details
         editorial |= lori_editorial
+    elif key == 'adobe':
+        try:
+            document = _document(page_data)
+            author = ' '.join(document.xpath('string(//a[@data-t="details-contributor-link"])').split())[:150]
+            type_name = ' '.join(document.xpath('string(//*[@data-t="details-panel-license-type-text"])').split())[:80]
+            licence_types = [type_name] if type_name else []
+        except (ValueError, etree.Error):
+            pass
     licence = {
         'kind': 'editorial_only' if editorial else 'paid_license_required',
         'name': f'{source.name} · ' + ('только редакционное использование' if editorial else 'требуется лицензия'),
@@ -235,6 +246,8 @@ def catalog_conditions(page_url, image_url, page_data, declarations):
     }
     if editorial:
         licence['commercial_allowed'] = False
+    elif key == 'adobe' and licence_types:
+        licence['name'] += f' ({licence_types[0]})'
     return {'source': source.name, 'url': source.terms, 'license': licence, 'asset_id': asset_id,
             'provenance': 'official_catalog', 'evidence_scope': 'Совпадение ID карточки и опубликованного превью',
             'author': author, 'license_types': licence_types,

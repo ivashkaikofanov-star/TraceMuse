@@ -283,6 +283,16 @@ def _page_images(response, gallery):
                     and not re.search(r'/(?:tracking-pixel|beacon)(?:[./_-]|$)', path, re.I)):
                 urls.append(url)
     if identity := card_identity(response.url):
+        if identity[0] == 'adobe':
+            for url in tuple(urls):
+                if media_identity(url) != identity or not urlsplit(url).path.lower().endswith('.jpg'):
+                    continue
+                # Adobe publishes watermarked previews at several sizes using the same asset token.
+                address = urlsplit(url)
+                path = re.sub(r'/\d{3,4}_F_(?=[1-9]\d{4,15}_)', '/240_F_', address.path, count=1)
+                variant = address._replace(path=path).geturl()
+                if variant not in urls:
+                    urls.append(variant)
         urls.sort(key=lambda url: identity != media_identity(url))
     return page, [(url, by_url.get(url, [])) for url in urls]
 

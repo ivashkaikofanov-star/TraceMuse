@@ -132,6 +132,8 @@ def render_pdf(audit: dict | list[dict], *, errors: list[dict] | None = None) ->
             elif card['status'] == 'not_found':
                 section.append(Paragraph('<b>Совпадение не найдено.</b>', body))
                 section.append(Paragraph('<b>Источник лицензии:</b> Не найден.', quiet))
+                if (card.get('source_check') or {}).get('status') == 'possible':
+                    section.append(Paragraph('На указанной странице найдено похожее изображение. Нужна сверка.', body))
             elif card['status'] in {'matched_unknown', 'metadata_hint', 'partial'}:
                 section.append(Paragraph(f'<font color="#f18a58"><b>{_text(card["headline"])}</b></font>', body))
                 for key, label in (('source_url', 'Источник совпадения'), ('media_url', 'Совпавшее изображение'),

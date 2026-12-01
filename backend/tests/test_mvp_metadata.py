@@ -3,7 +3,7 @@ from urllib.parse import quote
 
 from app.media_metadata import metadata_hints, repair_mojibake
 from app.photo_license import merge_material, merge_web_evidence
-from app.stock_sources import card_identity, catalog_conditions, media_identity
+from app.stock_sources import card_from_clue, card_identity, catalog_conditions, media_identity
 
 
 def test_ria_metadata_builds_card_from_iptc_object_name():
@@ -65,3 +65,17 @@ def test_lori_editorial_policy_requires_official_bound_preview():
     assert not catalog_conditions(card, image.replace('6789123', '6789124'), document, [])
     assert not catalog_conditions(card, image.replace('prv2.lori-images.net', 'example.com'), document, [])
     assert not catalog_conditions(card, image, b'<html>No material-specific conditions</html>', [])
+
+
+def test_adobe_short_link_and_matching_cdn_identify_one_asset():
+    url = card_from_clue('Adobe Stock', '6789123')
+    assert url == 'https://stock.adobe.com/6789123'
+    canonical = 'https://stock.adobe.com/images/forest/6789123'
+    image = 'https://t3.ftcdn.net/jpg/01/01/01/01/240_F_6789123_preview.jpg'
+    assert card_identity(url) == card_identity(canonical) == media_identity(image)
+    page = (b'<a data-t="details-contributor-link">Test Photographer</a>'
+            b'<span data-t="details-panel-license-type-text">Enhanced</span>')
+    evidence = catalog_conditions(canonical, image, page, [])
+    assert evidence['license']['kind'] == 'paid_license_required' and evidence['license_types'] == ['Enhanced']
+    assert evidence['author'] == 'Test Photographer'
+    assert not catalog_conditions(canonical, image.replace('6789123', '6789124'), page, [])

@@ -8,6 +8,7 @@ type Check = (imageId: string, input?: string | FormData) => Promise<void>
 const sourceMessages = {
   confirmed: 'Источник подтверждён.',
   mismatch: 'Изображение на указанной странице отличается.',
+  possible: 'На странице найдено похожее изображение. Точное совпадение пока не подтверждено.',
   licence_unknown: 'Изображение совпало. Условия лицензии не найдены.',
   unavailable: 'Не удалось проверить страницу или её основное изображение.',
 }

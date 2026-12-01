@@ -49,8 +49,11 @@ MVP_OFFICIAL = {
     'I34': ('https://lori.ru/4770997', '4770997', 'Игорь Литвяк', 'editorial_only'),
     'I35': ('https://lori.ru/37554510', '37554510', 'Андрей Степанов', None),
     'I36': ('https://lori.ru/38202362', '38202362', 'E. O.', 'editorial_only'),
+    'I18': ('https://stock.adobe.com/2037688655', '2037688655', 'The Picture Pantry', 'paid_license_required'),
+    'I19': ('https://stock.adobe.com/2037679212', '2037679212', 'The Picture Pantry', 'paid_license_required'),
 }
-MVP_ORDER = (*MVP_OFFICIAL, 'I15', 'I18', 'I19', 'I31', 'I32', 'I39', 'I40', 'I41', 'I46', 'I64', 'I68')
+MVP_ORDER = ('I16', 'I17', 'I33', 'I34', 'I35', 'I36', 'I15', 'I18', 'I19', 'I31', 'I32',
+             'I39', 'I40', 'I41', 'I46', 'I64', 'I68')
 
 
 def write_json(path, data):
@@ -291,7 +294,7 @@ def run_mvp(client, directory, archive_path, stages, selected):
             kind = (source.get('license') or {}).get('kind')
             expected = MVP_OFFICIAL.get(identifier)
             verdict = 'DIAGNOSTIC'
-            if expected:
+            if expected and (identifier != 'I19' or phase == 'provided'):
                 url, asset_id, author, licence = expected
                 if (found == asset_id and kind and (not licence or kind == licence) and source.get('url')
                         and source_key(url) == source_key(source['url'])
@@ -314,7 +317,7 @@ def run_mvp(client, directory, archive_path, stages, selected):
             item, = upload(client, [controls[identifier]], reverse=True)['items']
             audit_id = item['id']
             image_id = record(identifier, audit_id, 'blind')
-            if identifier in {'I33', 'I34', 'I35', 'I36'}:
+            if identifier in {'I33', 'I34', 'I35', 'I36', 'I19'}:
                 client.post(f'/api/audits/{audit_id}/images/{image_id}/source',
                             json={'reference_url': MVP_OFFICIAL[identifier][0]}).raise_for_status()
                 record(identifier, audit_id, 'provided')

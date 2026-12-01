@@ -749,6 +749,8 @@ def _verify_source(asset, intended_use, photos, url, read, state):
         outcome = 'unavailable'
     elif verified:
         outcome = 'licence_unknown'
+    elif page.get('possible_images'):
+        outcome = 'possible'
     elif page.get('media_checked') and page.get('status') in {'checked', 'matched'}:
         outcome = 'mismatch'
     else:

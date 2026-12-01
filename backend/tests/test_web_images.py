@@ -23,6 +23,15 @@ def test_ria_gallery_credits_are_bound_to_their_own_photo():
     assert gallery['https://ria.ru/images/5647382.jpg']['source_leads'] == ['https://riamediabank.ru/media/5647382.html']
 
 
+def test_adobe_checks_the_small_preview_of_the_same_asset_only():
+    first = 'https://as1.ftcdn.net/jpg/01/01/01/01/1000_F_6789123_preview.jpg'
+    next_photo = first.replace('6789123', '6789124')
+    page = PublicResponse('https://stock.adobe.com/images/photo/6789123', 'text/html',
+                          f'<img src="{first}"><img src="{next_photo}">'.encode())
+    _, entries = web_images._page_images(page, {})
+    assert [url for url, _ in entries] == [first, first.replace('1000_F_', '240_F_'), next_photo]
+
+
 def raster(tmp_path):
     picture = Image.new('RGB', (360, 240), '#76cce1')
     draw = ImageDraw.Draw(picture)
