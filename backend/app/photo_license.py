@@ -2,6 +2,47 @@
 
 SHARE_ALIKE = 'Производные работы распространяются на совместимых условиях ShareAlike'
 CONFIRMED_MATCHES = frozenset({'bytes', 'pixels', 'transformed'})
+MATCH_STRENGTH = {'bytes': 4, 'pixels': 3, 'transformed': 2, 'similar': 1}
+
+
+def match_strength(record):
+    return MATCH_STRENGTH.get(record.get('match_kind'), 0)
+
+
+def merge_web_evidence(current, new):
+    """Combine observations of one source while keeping terms bound to their media."""
+    if not current:
+        return new
+    strongest = max((current, new), key=match_strength)
+    weaker = new if strongest is current else current
+    merged = {**weaker, **strongest}
+    for field in ('source_leads', 'matched_media'):
+        values = list(dict.fromkeys([*current.get(field, []), *new.get(field, [])]))
+        if values:
+            merged[field] = values[:12]
+    if current.get('license_conflict') or new.get('license_conflict'):
+        merged['license_conflict'] = True
+    if strongest.get('media_url') != weaker.get('media_url'):
+        for field in ('license_source', 'terms_url', 'terms', 'terms_failed', 'author', 'provenance', 'evidence_scope'):
+            if field not in strongest:
+                merged.pop(field, None)
+    return merged
+
+
+def merge_material(current, new):
+    if not current:
+        return new
+    strongest = max((current, new), key=lambda item: (bool(item.get('license', {}).get('kind')), match_strength(item)))
+    left, right = current.get('license', {}), new.get('license', {})
+    distinct = (left.get('kind') and right.get('kind') and
+                any(left.get(key) != right.get(key) for key in (
+                    'kind', 'url', 'commercial_allowed', 'attribution_required', 'restrictions')))
+    if current.get('license_conflict') or new.get('license_conflict') or distinct:
+        return strongest | {'license_conflict': True}
+    other = new if strongest is current else current
+    if strongest.get('media_url') == other.get('media_url'):
+        return {**other, **strongest, 'author': strongest.get('author') or other.get('author', '')}
+    return strongest
 
 
 def photo_credit(material: dict, modified: bool = False) -> str:
