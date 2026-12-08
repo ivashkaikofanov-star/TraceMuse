@@ -1,5 +1,5 @@
 export interface AuditSummary {
-  id: number
+  id: string | number // <-- ИЗМЕНЕНО: Теперь поддерживает UUID из Supabase
   batch_id?: string
   filename: string
   status: string
@@ -209,7 +209,7 @@ export function safeHref(value: string): string | undefined {
 }
 
 export function describeError(error: unknown): string {
-  if (error instanceof TypeError) return 'Нет связи с TraceMuse. Проверьте, запущен ли локальный сервер.'
+  if (error instanceof TypeError) return 'Нет связи с сервером. Проверьте интернет или статус API на Render.' // <-- ИЗМЕНЕНО
   return error instanceof Error ? error.message : 'Не удалось выполнить действие.'
 }
 

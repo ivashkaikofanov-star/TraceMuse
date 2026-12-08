@@ -1,13 +1,14 @@
 import { useEffect, useState } from 'react'
 import { ArrowDownToLine, ArrowLeft, ArrowUpRight, FileSearch, LoaderCircle, RotateCcw, Trash2 } from 'lucide-react'
-import { describeError, formatDate, formatSize, json, request, safeHref, statusLabel } from './api'
-import type { Audit, AuditSummary, Extraction, Registry } from './api'
+import { describeError, formatDate, formatSize, statusLabel } from './api'
+import type { Audit, Extraction, Registry } from './api'
 import { Notice, PageTitle, Risk } from './ui'
 import { AuditConsent, localOptions } from './NewAudit'
 import { ImageReviewSection } from './ImageReview'
+import { supabase } from './supabaseClient'
 
 function ExternalLink({ url, children }: { url: string, children: React.ReactNode }) {
-  const href = safeHref(url)
+  const href = url && url.startsWith('http') ? url : undefined
   return href ? <a className="text-link external-link" href={href} target="_blank" rel="noreferrer">{children}<ArrowUpRight size={15} /></a> : <span>{children}</span>
 }
 
@@ -93,7 +94,7 @@ function RegistryItem({ item }: { item: Registry }) {
   </article>
 }
 
-export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (id: number) => void, onDelete: () => void }) {
+export function AuditDetail({ id, onDelete }: { id: string | number, onRerun: (id: string | number) => void, onDelete: () => void }) {
   const [audit, setAudit] = useState<Audit | null>(null)
   const [loadError, setLoadError] = useState('')
   const [actionError, setActionError] = useState('')
@@ -102,25 +103,46 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
   const [confirmDeletion, setConfirmDeletion] = useState(false)
 
   useEffect(() => {
-    const controller = new AbortController()
-    request<Audit>(`/audits/${id}`, { signal: controller.signal }).then(setAudit).catch(error => {
-      if (!controller.signal.aborted) setLoadError(describeError(error))
-    })
-    return () => controller.abort()
+    let isMounted = true;
+    supabase
+      .from('tracemuse_tasks')
+      .select('*')
+      .eq('id', id)
+      .single()
+      .then(({ data, error }) => {
+        if (!isMounted) return;
+        if (error) {
+          setLoadError(describeError(error));
+          return;
+        }
+        
+        if (data.status === 'done') {
+          setAudit({
+            id: data.id,
+            filename: data.file_name,
+            status: 'completed',
+            created_at: data.created_at,
+            result: data.result_json?.result || data.result_json, // Обрабатываем структуру от воркера
+          } as any);
+        } else if (data.status === 'error') {
+          setLoadError('Ошибка при обработке воркером: ' + data.error_message);
+        } else {
+          setLoadError(`Проверка еще не завершена (Статус: ${data.status}). Пожалуйста, подождите или обновите страницу.`);
+        }
+      });
+    return () => { isMounted = false; };
   }, [id])
 
-  async function rerun() {
-    if (activeAction) return
-    setActiveAction('rerun')
-    setActionError('')
-    try {
-      const result = await request<AuditSummary>(`/audits/${id}/rerun`, json('POST', options))
-      onRerun(result.id)
-    } catch (error) {
-      setActionError(describeError(error))
-    } finally {
-      setActiveAction('')
-    }
+  // Скачивание JSON напрямую из браузера
+  const downloadJson = () => {
+    if (!audit) return;
+    const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(audit.result, null, 2));
+    const downloadAnchorNode = document.createElement('a');
+    downloadAnchorNode.setAttribute("href", dataStr);
+    downloadAnchorNode.setAttribute("download", audit.filename + ".json");
+    document.body.appendChild(downloadAnchorNode);
+    downloadAnchorNode.click();
+    downloadAnchorNode.remove();
   }
 
   async function remove() {
@@ -128,7 +150,9 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
     setActiveAction('delete')
     setActionError('')
     try {
-      await request(`/audits/${id}`, { method: 'DELETE' })
+      // Удаляем из Supabase
+      const { error } = await supabase.from('tracemuse_tasks').delete().eq('id', id);
+      if (error) throw error;
       onDelete()
     } catch (error) {
       setActionError(describeError(error))
@@ -144,11 +168,10 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
   ))]
   const legal = result?.legal
   const ai = result?.ai
+  
+  // Заменяем кнопку PDF на JSON, так как PDF генерируется локально на сервере
   const downloadButtons = audit?.status === 'completed' && <>
-    <a className="button button-primary" href={audit.batch_id ? `/api/batches/${audit.batch_id}/report.pdf` : `/api/audits/${id}/report.pdf`} download>
-      <ArrowDownToLine size={17} /> {audit.batch_id ? 'Общий PDF' : 'PDF'}
-    </a>
-    <a className="button button-secondary" href={`/api/audits/${id}/report.json`} download><ArrowDownToLine size={17} /> JSON</a>
+    <button className="button button-secondary" onClick={downloadJson}><ArrowDownToLine size={17} /> Скачать JSON</button>
   </>
 
   const back = <a className="subnav text-link" href="#/history"><ArrowLeft size={16} /> История проверок</a>
@@ -158,24 +181,13 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
   return <>
     {back}
     <PageTitle title={audit.filename.replace(/\.[^.]+$/, '') || audit.filename} description={`Проверка №${audit.id} · ${formatDate(audit.created_at)} · ${statusLabel(audit.status)}`} actions={downloadButtons} />
-    {result?.image_review && <ImageReviewSection review={result.image_review} auditId={id}
-      canRetry={Boolean(result.options?.online_search)}
-      check={async (imageId, input) => {
-        const operation = typeof input === 'string' ? 'source' : input ? 'source-evidence' : 'retry'
-        const options = input instanceof FormData ? { method: 'POST', body: input }
-          : json('POST', typeof input === 'string' ? { reference_url: input } : { use_cache: false })
-        const update = await request<Audit>(`/audits/${id}/images/${imageId}/${operation}`, options)
-        setAudit(current => {
-          if (!current?.result?.image_review || current.id !== update.id) return current
-          const review = current.result.image_review
-          const refreshed = update.result?.image_review
-          const card = refreshed?.cards.find(item => item.id === imageId)
-          if (!refreshed || !card) return current
-          return { ...current, result: { ...current.result, image_review: {
-            ...review, cards: review.cards.map(item => item.id === imageId ? card : item),
-          } } }
-        })
+    
+    {result?.image_review && <ImageReviewSection review={result.image_review} auditId={Number(id)}
+      canRetry={false} // Отключаем кнопку повторного поиска для облачной версии
+      check={async () => {
+        alert('Повторный поиск отключен в облачной версии. Запустите проверку заново.');
       }} />}
+      
     <details className="panel result-panel evidence-details" open={!result?.image_review?.cards.length}>
     <summary>Доказательства и подробности проверки</summary>
     <section className="panel result-panel verdict">
@@ -218,14 +230,10 @@ export function AuditDetail({ id, onRerun, onDelete }: { id: number, onRerun: (i
 
     <section className="panel result-panel manage-panel">
       <details>
-        <summary><RotateCcw size={18} /> Повторить проверку</summary>
-        <AuditConsent value={options} onChange={setOptions} disabled={Boolean(activeAction)} />
-          {options.online_search && <label className="consent-choice">
-            <input type="checkbox" checked={options.use_cache === false}
-              onChange={event => setOptions({ ...options, use_cache: !event.target.checked })} />
-            <span>Проверить источники заново без кеша</span>
-          </label>}
-        <button className="button button-secondary" type="button" onClick={rerun} disabled={Boolean(activeAction)}>{activeAction === 'rerun' ? <LoaderCircle className="spinning" size={18} /> : <FileSearch size={17} />} Запустить повторно</button>
+        <summary><RotateCcw size={18} /> Повторить проверку (Локально)</summary>
+        <p className="muted" style={{ marginBottom: '10px' }}>Для повторного поиска загрузите файл заново на главной странице.</p>
+        <AuditConsent value={options} onChange={setOptions} disabled={true} />
+        <button className="button button-secondary" type="button" disabled={true}><FileSearch size={17} /> Запустить повторно</button>
       </details>
       <button className="button button-danger" type="button" onClick={() => setConfirmDeletion(!confirmDeletion)} disabled={Boolean(activeAction)}><Trash2 size={17} /> Удалить проверку</button>
       {confirmDeletion && <div className="confirmation">
