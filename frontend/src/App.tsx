@@ -4,13 +4,12 @@ import {
   ChevronRight, CircleAlert, FileSearch, FileText, FolderOpen, History, Image,
   LayoutGrid, LockKeyhole, Plus, Settings2, ShieldCheck,
 } from 'lucide-react'
-import { describeError, formatDate, formatSize } from './api'
-import type { AuditSummary } from './api'
+import { describeError, formatDate, formatSize, request } from './api'
+import type { AuditSummary, Health } from './api'
 import { NewAudit } from './NewAudit'
 import { AuditDetail } from './AuditDetail'
 import { SettingsPage } from './SettingsPage'
 import { Notice, PageTitle, Risk } from './ui'
-import { supabase } from './supabaseClient'
 
 const nav = [
   { route: '/', label: 'Обзор', icon: LayoutGrid },
@@ -56,8 +55,8 @@ function AuditTable({ items, reports = false }: { items: AuditSummary[], reports
       </a>
       <Risk value={item.risk_level} />
       {reports ? <div className="report-actions">
-        {/* Ссылки на скачивание PDF временно убраны, так как PDF генерируется локально */}
-        <a className="button button-quiet button-compact" href={`#/audits/${item.id}`} title={`Открыть отчёт для ${item.filename}`}><ArrowDownToLine size={15} />Открыть</a>
+        <a className="button button-quiet button-compact" href={item.batch_id ? `/api/batches/${item.batch_id}/report.pdf` : `/api/audits/${item.id}/report.pdf`} title={`Скачать PDF для ${item.filename}`} download><ArrowDownToLine size={15} />PDF</a>
+        <a className="button button-quiet button-compact" href={`/api/audits/${item.id}/report.json`} title={`Скачать JSON для ${item.filename}`} download><ArrowDownToLine size={15} />JSON</a>
       </div> : <a className="icon-button row-arrow" href={`#/audits/${item.id}`} aria-label={`Открыть проверку ${item.filename}`}><ChevronRight size={19} /></a>}
     </article>)}
   </div>
@@ -116,12 +115,12 @@ function Dashboard({ items, loading, error }: { items: AuditSummary[], loading: 
 
 export default function App() {
   const [route, setRoute] = useState(readRoute)
+  const [health, setHealth] = useState<Health | null>(null)
+  const [healthPending, setHealthPending] = useState(true)
   const [items, setItems] = useState<AuditSummary[]>([])
   const [historyLoading, setHistoryLoading] = useState(true)
   const [historyError, setHistoryError] = useState('')
-  
-  // Изменено регулярное выражение: теперь поддерживает UUID (буквы, цифры, дефисы)
-  const detailMatch = /^\/audits\/([a-zA-Z0-9-]+)$/.exec(route)
+  const detailMatch = /^\/audits\/(\d+)$/.exec(route)
   const needsHistory = route === '/' || route === '/history' || route === '/reports'
 
   useEffect(() => {
@@ -133,55 +132,59 @@ export default function App() {
     return () => window.removeEventListener('hashchange', update)
   }, [])
 
-  // Загрузка истории из Supabase
-  const loadHistory = useCallback(() => {
+  useEffect(() => {
+    const controller = new AbortController()
+    const check = () => request<Health>('/health', { signal: controller.signal }).then(result => {
+      if (!controller.signal.aborted) setHealth(result)
+    }).catch(() => {
+      if (!controller.signal.aborted) setHealth(null)
+    }).finally(() => {
+      if (!controller.signal.aborted) setHealthPending(false)
+    })
+    void check()
+    const timer = window.setInterval(check, 15000)
+    return () => {
+      window.clearInterval(timer)
+      controller.abort()
+    }
+  }, [])
+
+  const loadHistory = useCallback((signal: AbortSignal) => {
     setHistoryLoading(true)
     setHistoryError('')
-    
-    supabase
-      .from('tracemuse_tasks')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .then(({ data, error }) => {
-        if (error) {
-          setHistoryError(describeError(error))
-        } else if (data) {
-          const mappedItems: AuditSummary[] = data.map(row => ({
-            id: row.id,
-            filename: row.file_name,
-            status: row.status === 'done' ? 'completed' : row.status,
-            created_at: row.created_at,
-            risk_level: row.result_json?.result?.assessment?.level || row.result_json?.assessment?.level || null,
-          }))
-          setItems(mappedItems)
-        }
-        setHistoryLoading(false)
-      })
+    return request<{ items: AuditSummary[] }>('/audits', { signal }).then(result => {
+      if (!signal.aborted) setItems(result.items)
+    }).catch(error => {
+      if (!signal.aborted) setHistoryError(describeError(error))
+    }).finally(() => {
+      if (!signal.aborted) setHistoryLoading(false)
+    })
   }, [])
 
   useEffect(() => {
     if (!needsHistory) return
-    loadHistory()
-  }, [needsHistory, loadHistory])
+    const controller = new AbortController()
+    void loadHistory(controller.signal)
+    return () => controller.abort()
+  }, [needsHistory, health?.status, loadHistory])
 
   const title = detailMatch ? 'Результаты проверки' : route === '/settings' ? 'Настройки' : nav.find(item => item.route === route)?.label ?? 'Страница не найдена'
   useEffect(() => { document.title = `${title} · TraceMuse` }, [title])
 
   let page: React.ReactNode
   if (route === '/') page = <Dashboard items={items} loading={historyLoading} error={historyError} />
-  else if (route === '/new') page = <NewAudit maxUploadMb={50} maxFiles={1} onOpen={(id) => navigate(`/audits/${id}`)} />
+  else if (route === '/new') page = <NewAudit maxUploadMb={health?.max_upload_mb} maxFiles={health?.max_files} onOpen={(id) => navigate(`/audits/${id}`)} />
   else if (route === '/history' || route === '/reports') {
     const reports = route === '/reports'
     page = <>
-      <PageTitle title={reports ? 'Отчёты' : 'История проверок'} description={reports ? 'Скачивайте результаты в JSON для обработки.' : 'Открывайте результаты сохранённых проверок.'}
+      <PageTitle title={reports ? 'Отчёты' : 'История проверок'} description={reports ? 'Скачивайте результаты в PDF для просмотра или в JSON для обработки.' : 'Открывайте результаты сохранённых проверок и запускайте их повторно.'}
         actions={<a className="button button-primary" href="#/new"><Plus size={18} /> Новая проверка</a>} />
       <section className="panel history-panel" aria-label={title}>
         {historyError ? <Notice error>{historyError}</Notice> : historyLoading ? <Notice>Загружаем историю…</Notice> : <AuditTable items={reports ? items.filter(item => item.status === 'completed') : items} reports={reports} />}
       </section>
     </>
   } else if (detailMatch) {
-    // Теперь передаем строку ID вместо Number()
-    page = <AuditDetail key={detailMatch[1]} id={detailMatch[1]} onRerun={(id) => navigate(`/audits/${id}`)} onDelete={() => navigate('/history')} />
+    page = <AuditDetail key={detailMatch[1]} id={Number(detailMatch[1])} onRerun={(id) => navigate(`/audits/${id}`)} onDelete={() => navigate('/history')} />
   } else if (route === '/settings') page = <SettingsPage />
   else page = <><PageTitle title="Страница не найдена" /><a className="button button-secondary" href="#/"><ArrowLeft size={17} /> На обзор</a></>
 
@@ -197,13 +200,12 @@ export default function App() {
         })}
         <a className={route === '/settings' ? 'nav-item nav-settings active' : 'nav-item nav-settings'} href="#/settings" aria-current={route === '/settings' ? 'page' : undefined}><Settings2 size={19} strokeWidth={1.75} /><span>Настройки</span></a>
       </nav>
-      <div className="sidebar-footer"><LockKeyhole size={17} /><div><strong>Облачная обработка</strong><span>Внешние сервисы по согласию</span></div></div>
+      <div className="sidebar-footer"><LockKeyhole size={17} /><div><strong>Локальная обработка</strong><span>Внешние сервисы по согласию</span></div></div>
     </aside>
     <div className="workspace">
       <header className="topbar">
         <div className="breadcrumbs"><span>Рабочая область</span><ChevronRight size={14} /><b>{title}</b></div>
-        {/* Индикатор теперь всегда показывает, что облако доступно */}
-        <div className={`connection online`} role="status"><span />Облачный сервер доступен</div>
+        <div className={`connection ${health?.status === 'ok' ? 'online' : ''}`} role="status"><span />{healthPending ? 'Подключаемся…' : health?.status === 'ok' ? 'Локальный API доступен' : 'Локальный API недоступен'}</div>
       </header>
       <main className="content" id="content">
         {page}
